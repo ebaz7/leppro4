@@ -2298,3 +2298,28 @@ export interface ProductionPlanConfig {
     updatedAt?: string;
     updatedBy?: string;
 }
+
+export interface UserActivityLog {
+    id: string;
+    timestamp: number;
+    isoTimestamp: string;
+    shamsiDate: string;
+    shamsiTime: string;
+    userId: string;
+    username: string;
+    userFullName: string;
+    userRole: string;
+    module: string;
+    moduleLabel: string;
+    action: string;
+    actionLabel: string;
+    actionCategory: 'auth' | 'create' | 'update' | 'approve' | 'reject_cancel' | 'delete' | 'security_denied' | 'other';
+    method: string;
+    path: string;
+    targetId?: string;
+    details?: string;
+    statusCode: number;
+    ip?: string;
+    platform?: string;
+}
+

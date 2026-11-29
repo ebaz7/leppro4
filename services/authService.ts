@@ -1,6 +1,6 @@
 
 import { User, UserRole, SystemSettings, RolePermissions } from '../types';
-import { apiCall, setAuthToken, setRefreshToken } from './apiService';
+import { apiCall, setAuthToken, setRefreshToken, getEffectiveApiUrl, getActorHeaders, getAuthToken } from './apiService';
 import { isWindowsDesktopApp, isWebApp } from '../utils/platformDetection';
 
 const CURRENT_USER_KEY = 'app_current_user';
@@ -326,6 +326,39 @@ export const login = async (username: string, password: string): Promise<User | 
 };
 
 export const logout = (): void => {
+    try {
+        const user = getCurrentUser();
+        if (user && typeof fetch === 'function') {
+            const url = getEffectiveApiUrl('/api/activity-logs');
+            const headers: Record<string, string> = {
+                'Content-Type': 'application/json',
+                ...getActorHeaders()
+            };
+            const token = getAuthToken();
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+            fetch(url, {
+                method: 'POST',
+                headers,
+                keepalive: true,
+                body: JSON.stringify({
+                    currentUser: {
+                        id: user.id,
+                        username: user.username,
+                        fullName: user.fullName || (user as any).name,
+                        role: user.role
+                    },
+                    module: 'auth',
+                    moduleLabel: 'احراز هویت و ورود',
+                    action: 'logout',
+                    actionLabel: 'خروج از حساب کاربری',
+                    actionCategory: 'auth',
+                    path: '/logout',
+                    targetId: user.id || user.username,
+                    details: `خروج کاربر ${user.fullName || user.username}`
+                })
+            }).catch(() => {});
+        }
+    } catch {}
     clearAuthStorage();
 };
 

@@ -123,6 +123,7 @@ import BotManager from "./settings/BotManager";
 import { CustomerExitNotificationConfig } from "./settings/CustomerExitNotificationConfig";
 import { WhatsAppDiagnosticTool } from "./settings/WhatsAppDiagnosticTool";
 import { DigitalCardModule } from "./DigitalCardModule";
+import UserActivityHistoryPanel from "./settings/UserActivityHistoryPanel";
 
 // Internal QRCode Component with Local Offline Generation
 const QRCode = ({ value, size }: { value: string; size: number }) => {
@@ -212,6 +213,7 @@ const Settings: React.FC<SettingsProps> = ({
     | "integrations"
     | "whatsapp"
     | "permissions"
+    | "activity-history"
     | "warehouse"
     | "commerce"
     | "templates"
@@ -1247,11 +1249,21 @@ const Settings: React.FC<SettingsProps> = ({
     }
   }, []);
 
-  const isAdmin = currentUser?.role === "ADMIN";
+  const isAdmin = currentUser?.role === "ADMIN" || String(currentUser?.role || "").toLowerCase() === "admin";
   const hasFullSettings =
     isAdmin ||
     (currentUser &&
       settings?.rolePermissions?.[currentUser.role]?.canManageSettings);
+  const canViewActivityHistory = Boolean(
+    hasFullSettings ||
+      (currentUser as any)?.isSuperAdmin === true ||
+      String(currentUser?.role || "").toLowerCase() === "admin" ||
+      String(currentUser?.role || "").toLowerCase() === "ceo" ||
+      (Array.isArray(currentUser?.roles) &&
+        currentUser.roles.some((r: any) =>
+          ["admin", "ceo"].includes(String(r || "").toLowerCase())
+        ))
+  );
   const canManageTradeSettings =
     isAdmin ||
     hasFullSettings ||
@@ -1262,12 +1274,13 @@ const Settings: React.FC<SettingsProps> = ({
     // Force navigation to trade if they ONLY have trade settings
     if (
       !hasFullSettings &&
+      !canViewActivityHistory &&
       canManageTradeSettings &&
       activeCategory !== "commerce"
     ) {
       setActiveCategory("commerce");
     }
-  }, [hasFullSettings, canManageTradeSettings, activeCategory]);
+  }, [hasFullSettings, canViewActivityHistory, canManageTradeSettings, activeCategory]);
 
   useEffect(() => {
     if (propSettings) {
@@ -2571,6 +2584,15 @@ const Settings: React.FC<SettingsProps> = ({
               </button>
             </>
           )}
+          {canViewActivityHistory && (
+            <button
+              type="button"
+              onClick={() => setActiveCategory("activity-history")}
+              className={`whitespace-nowrap flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl text-xs md:text-sm font-medium transition-all ${activeCategory === "activity-history" ? "bg-indigo-600 text-white shadow-md font-bold" : "text-gray-600 dark:text-gray-300 hover:bg-gray-200/60 dark:hover:bg-gray-800"}`}
+            >
+              <History size={16} /> تاریخچه فعالیت کاربران
+            </button>
+          )}
         </nav>
       </div>
 
@@ -2582,6 +2604,8 @@ const Settings: React.FC<SettingsProps> = ({
           </div>
         ) : activeCategory === "fiscal" ? (
           <FiscalYearManager settings={settings} onSettingsChange={(newSettings) => setSettings(newSettings)} />
+        ) : activeCategory === "activity-history" && canViewActivityHistory ? (
+          <UserActivityHistoryPanel currentUser={currentUser} settings={settings} />
         ) : (
           <>
             {activeCategory !== "theme" && activeCategory !== "desktop" && activeCategory !== "updates" && (

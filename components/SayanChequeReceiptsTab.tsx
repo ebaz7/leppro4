@@ -26,7 +26,7 @@ import { ChequeReceiptDetailModal } from './sayan-cheques/ChequeReceiptDetailMod
 import { A5ChequeReceiptPrintModal } from './sayan-cheques/A5ChequeReceiptPrintModal';
 import { MobileAttachmentUploader, ReceiptAttachment } from './sayan-cheques/MobileAttachmentUploader';
 import { ChequeWorkflowSettingsModal, ChequeWorkflowConfig } from './ChequeWorkflowSettingsModal';
-import { getEffectiveApiUrl, getAuthToken, resolveImageUrl } from '../services/apiService';
+import { getEffectiveApiUrl, getAuthToken, resolveImageUrl, getActorHeaders } from '../services/apiService';
 import { FileViewerModal } from './FileViewerModal';
 import { printChequeCartableReport, downloadChequeCartablePdfReport } from '../utils/chequeCartableReport';
 
@@ -209,6 +209,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         const url = getEffectiveApiUrl(urlPath);
         const token = getAuthToken();
         const headers: Record<string, string> = {
+            ...getActorHeaders(),
             ...(options.headers as Record<string, string> || {})
         };
         if (options.body && typeof options.body === 'string' && !headers['Content-Type']) {
@@ -300,21 +301,9 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         }
     }, [configuredDefaultCompanyId, selectedCompanyId]);
 
-    // Check if current user is allowed to perform final approval
-    const isDirectFinalAllowed = useMemo(() => {
-        const uRole = String(currentUser?.role || '').toUpperCase();
-        const uRoles = Array.isArray(currentUser?.roles) ? currentUser.roles.map((r: any) => String(r).toUpperCase()) : [];
-        if (uRole === 'ADMIN' || uRole === 'CEO' || uRoles.includes('ADMIN') || uRoles.includes('CEO')) return true;
-        if (workflowConfig.requireCeoApproval === false) return true;
-        if (workflowConfig.allowAccountingFinalApproval && (uRole === 'FINANCIAL' || uRole === 'ACCOUNTANT' || uRoles.includes('FINANCIAL') || uRoles.includes('ACCOUNTANT'))) return true;
-        if (Array.isArray(workflowConfig.allowedFinalApproverUserIds) && workflowConfig.allowedFinalApproverUserIds.includes(String(currentUser?.id))) return true;
-        if (Array.isArray(workflowConfig.allowedFinalApproverRoles) && (workflowConfig.allowedFinalApproverRoles.includes(uRole) || workflowConfig.allowedFinalApproverRoles.some((r: string) => uRoles.includes(r)))) return true;
-        return false;
-    }, [currentUser, workflowConfig]);
-
-    // Dynamic Permissions based on Settings & Roles
+    // Dynamic Permissions based on Settings & Roles (Strict RBAC — never leak approval rights when requireCeoApproval is false)
     const resolvedPermissions = useMemo(() => {
-        let perms = currentUser?.rolePermissions || {};
+        let perms: any = currentUser?.rolePermissions || {};
         if (settings) {
             try {
                 perms = getRolePermissions(currentUser?.role, settings, currentUser);
@@ -322,19 +311,80 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 console.error("Error resolving role permissions in SayanChequeReceiptsTab:", e);
             }
         }
-        
-        const isAdmin = currentUser?.role === UserRole.ADMIN || currentUser?.roles?.includes(UserRole.ADMIN) || currentUser?.roles?.includes('admin');
-        const isCeo = currentUser?.role === UserRole.CEO || currentUser?.role === 'CEO' || currentUser?.role === 'MANAGER' || currentUser?.roles?.includes('ceo');
-        
+
+        const uRoleRaw = String(currentUser?.role || '');
+        const uRoleUpper = uRoleRaw.toUpperCase();
+        const uRoleLower = uRoleRaw.toLowerCase();
+        const uRolesUpper = Array.isArray(currentUser?.roles) ? currentUser.roles.map((r: any) => String(r).toUpperCase()) : [];
+        const uRolesLower = Array.isArray(currentUser?.roles) ? currentUser.roles.map((r: any) => String(r).toLowerCase()) : [];
+
+        const isAdmin = Boolean(
+            (currentUser as any)?.isSuperAdmin === true ||
+            uRoleLower === 'admin' ||
+            uRolesLower.includes('admin')
+        );
+        const isCeo = Boolean(
+            uRoleLower === 'ceo' ||
+            uRolesLower.includes('ceo')
+        );
+        const isFinancial = Boolean(
+            uRoleLower === 'financial' ||
+            uRolesLower.includes('financial')
+        );
+        const isAccountant = Boolean(
+            uRoleLower === 'accountant' ||
+            uRolesLower.includes('accountant')
+        );
+
+        const canSayanApproveAccounting = Boolean(
+            isAdmin ||
+            perms.canSayanApproveAccounting === true ||
+            (perms.canSayanApproveAccounting === undefined && isFinancial)
+        );
+
+        const explicitSettingsFinalUser = Boolean(
+            Array.isArray(settings?.sayanChequeFinalApprovalUserIds) &&
+            (
+                (currentUser?.id && settings.sayanChequeFinalApprovalUserIds.includes(String(currentUser.id))) ||
+                (currentUser?.username && settings.sayanChequeFinalApprovalUserIds.includes(String(currentUser.username)))
+            )
+        );
+        const explicitWorkflowFinalUser = Boolean(
+            Array.isArray(workflowConfig.allowedFinalApproverUserIds) &&
+            currentUser?.id &&
+            workflowConfig.allowedFinalApproverUserIds.includes(String(currentUser.id))
+        );
+        const isDirectFinalAllowedByRole = Boolean(
+            workflowConfig.requireCeoApproval === false &&
+            workflowConfig.allowAccountingFinalApproval === true &&
+            (
+                canSayanApproveAccounting ||
+                ((isFinancial || isAccountant || (Array.isArray(workflowConfig.allowedFinalApproverRoles) && (workflowConfig.allowedFinalApproverRoles.includes(uRoleUpper) || workflowConfig.allowedFinalApproverRoles.some((r: string) => uRolesUpper.includes(r))))) &&
+                    perms.canSayanApproveAccounting !== false &&
+                    perms.canSayanApproveCeo !== false &&
+                    (isFinancial || isAccountant))
+            )
+        );
+
+        const canSayanApproveCeo = Boolean(
+            isAdmin ||
+            isCeo ||
+            perms.canSayanApproveCeo === true ||
+            perms.canSayanFinalApprove === true ||
+            explicitSettingsFinalUser ||
+            explicitWorkflowFinalUser ||
+            isDirectFinalAllowedByRole
+        );
+
         return {
-            canSayanRegisterCheque: isAdmin || perms.canSayanRegisterCheque !== false, // default to true if not explicitly restricted
-            canSayanEditReceipt: isAdmin || perms.canSayanEditReceipt === true || (perms.canSayanEditReceipt === undefined && (currentUser?.role === UserRole.FINANCIAL || currentUser?.roles?.includes('financial'))),
-            canSayanApproveAccounting: isAdmin || perms.canSayanApproveAccounting === true || (perms.canSayanApproveAccounting === undefined && (currentUser?.role === UserRole.FINANCIAL || currentUser?.roles?.includes('financial'))),
-            canSayanApproveCeo: isAdmin || isCeo || isDirectFinalAllowed || perms.canSayanApproveCeo === true,
-            canSayanDeleteReceipt: isAdmin || perms.canSayanDeleteReceipt === true || (perms.canSayanDeleteReceipt === undefined && (currentUser?.role === UserRole.FINANCIAL || currentUser?.roles?.includes('financial'))),
-            canConfigureWorkflow: isAdmin || isCeo || currentUser?.role === UserRole.FINANCIAL
+            canSayanRegisterCheque: isAdmin || (settings ? perms.canSayanRegisterCheque === true : perms.canSayanRegisterCheque !== false),
+            canSayanEditReceipt: isAdmin || perms.canSayanEditReceipt === true || (perms.canSayanEditReceipt === undefined && isFinancial),
+            canSayanApproveAccounting,
+            canSayanApproveCeo,
+            canSayanDeleteReceipt: isAdmin || perms.canSayanDeleteReceipt === true || (perms.canSayanDeleteReceipt === undefined && isFinancial),
+            canConfigureWorkflow: isAdmin || isCeo || isFinancial
         };
-    }, [currentUser, settings, isDirectFinalAllowed]);
+    }, [currentUser, settings, workflowConfig]);
 
     const isFinancialOrAdmin = resolvedPermissions.canSayanApproveAccounting;
     const isCeoOrAdmin = resolvedPermissions.canSayanApproveCeo;
@@ -610,7 +660,13 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     receiptNo: cleanNo,
-                    currentUser: { id: currentUser?.id, name: currentUser?.fullName || currentUser?.name }
+                    currentUser: {
+                        id: currentUser?.id,
+                        username: currentUser?.username,
+                        name: currentUser?.fullName || currentUser?.name || currentUser?.username,
+                        role: currentUser?.role,
+                        roles: currentUser?.roles
+                    }
                 })
             });
             const data = await safeParseJson(res);
@@ -1180,7 +1236,14 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     isCustomerSelfIssuer: Boolean(r.isCustomerSelfIssuer)
                 })),
                 attachments: sanitizedAttachments,
-                createdByName: currentUser?.name || 'کاربر سیستم'
+                createdByName: currentUser?.fullName || currentUser?.name || currentUser?.username || 'کاربر سیستم',
+                currentUser: {
+                    id: currentUser?.id,
+                    username: currentUser?.username,
+                    name: currentUser?.fullName || currentUser?.name || currentUser?.username,
+                    role: currentUser?.role,
+                    roles: currentUser?.roles
+                }
             };
 
             const res = await apiFetch('/api/sayan/cheque-receipts', {
@@ -1277,7 +1340,14 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     ...updatedData,
                     approveForCEO: isApproveForCEO,
                     reviewerId: currentUser?.id,
-                    reviewerName: currentUser?.name || 'کارشناس حسابداری'
+                    reviewerName: currentUser?.fullName || currentUser?.name || currentUser?.username || 'کارشناس حسابداری',
+                    currentUser: {
+                        id: currentUser?.id,
+                        username: currentUser?.username,
+                        name: currentUser?.fullName || currentUser?.name || currentUser?.username,
+                        role: currentUser?.role,
+                        roles: currentUser?.roles
+                    }
                 })
             });
 
@@ -1326,7 +1396,14 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     approverId: currentUser?.id,
-                    approverName: currentUser?.name || 'مدیرعامل'
+                    approverName: currentUser?.fullName || currentUser?.name || currentUser?.username || 'مدیرعامل',
+                    currentUser: {
+                        id: currentUser?.id,
+                        username: currentUser?.username,
+                        name: currentUser?.fullName || currentUser?.name || currentUser?.username,
+                        role: currentUser?.role,
+                        roles: currentUser?.roles
+                    }
                 })
             });
 
@@ -1372,7 +1449,14 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     rejectReason: reason,
-                    rejectedBy: currentUser?.name || 'کاربر'
+                    rejectedBy: currentUser?.fullName || currentUser?.name || currentUser?.username || 'کاربر',
+                    currentUser: {
+                        id: currentUser?.id,
+                        username: currentUser?.username,
+                        name: currentUser?.fullName || currentUser?.name || currentUser?.username,
+                        role: currentUser?.role,
+                        roles: currentUser?.roles
+                    }
                 })
             });
 
@@ -1398,7 +1482,16 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             const res = await apiFetch('/api/sayan/cheque-receipts/delete-draft', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ receiptId })
+                body: JSON.stringify({
+                    receiptId,
+                    currentUser: {
+                        id: currentUser?.id,
+                        username: currentUser?.username,
+                        name: currentUser?.fullName || currentUser?.name || currentUser?.username,
+                        role: currentUser?.role,
+                        roles: currentUser?.roles
+                    }
+                })
             });
 
             const data = await safeParseJson(res);
@@ -1460,7 +1553,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             const res = await apiFetch('/api/sayan/cheque-receipts/fix-invalid-sanad-one', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ fiscalYear })
+                body: JSON.stringify({ fiscalYear, currentUser })
             });
             const data = await safeParseJson(res);
             if (data.success) {
@@ -4353,7 +4446,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         <span>ابطال</span>
                                                     </button>
                                                 )}
-                                                {r.status !== 'CANCELLED' && rMode !== 'dalkam' && (regNeedsFix || r.status === 'PENDING_CEO') && (
+                                                {isCeoOrAdmin && r.status !== 'CANCELLED' && rMode !== 'dalkam' && (regNeedsFix || r.status === 'PENDING_CEO') && (
                                                     <button
                                                         type="button"
                                                         onClick={() => handleReRegisterInSayan(r.id)}
@@ -4364,7 +4457,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                         <span>ثبت سایان</span>
                                                     </button>
                                                 )}
-                                                {r.status !== 'CANCELLED' && (rMode !== 'sayan' && !dalkamDone && (r.status === 'PENDING_CEO' || !!r.dalkamError)) && (
+                                                {isCeoOrAdmin && r.status !== 'CANCELLED' && (rMode !== 'sayan' && !dalkamDone && (r.status === 'PENDING_CEO' || !!r.dalkamError)) && (
                                                     <button
                                                         type="button"
                                                         onClick={() => r.status === 'PENDING_CEO' ? handleApproveByCeo(r.id) : handleRegisterInDalkam(r.id)}
@@ -4606,7 +4699,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     <span>ابطال</span>
                                                                 </button>
                                                             ) : null}
-                                                            {r.status !== 'CANCELLED' && rMode !== 'dalkam' && (regNeedsFix || r.status === 'PENDING_CEO') ? (
+                                                            {isCeoOrAdmin && r.status !== 'CANCELLED' && rMode !== 'dalkam' && (regNeedsFix || r.status === 'PENDING_CEO') ? (
                                                                 <button
                                                                     type="button"
                                                                     onClick={() => handleReRegisterInSayan(r.id)}
@@ -4618,7 +4711,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     <span>ثبت سایان</span>
                                                                 </button>
                                                             ) : null}
-                                                            {r.status !== 'CANCELLED' && (rMode !== 'sayan' && !dalkamDone && (r.status === 'PENDING_CEO' || !!r.dalkamError)) ? (
+                                                            {isCeoOrAdmin && r.status !== 'CANCELLED' && (rMode !== 'sayan' && !dalkamDone && (r.status === 'PENDING_CEO' || !!r.dalkamError)) ? (
                                                                 <button
                                                                     type="button"
                                                                     onClick={() => r.status === 'PENDING_CEO' ? handleApproveByCeo(r.id) : handleRegisterInDalkam(r.id)}

@@ -11,7 +11,7 @@ import { UserRole } from '../../types';
 import { shareElementToChat, openSendToChat } from '../../services/chatShareService';
 import { FileViewerModal } from '../FileViewerModal';
 import { MobileAttachmentUploader } from './MobileAttachmentUploader';
-import { getEffectiveApiUrl, getAuthToken, resolveImageUrl } from '../../services/apiService';
+import { getEffectiveApiUrl, getAuthToken, resolveImageUrl, getActorHeaders } from '../../services/apiService';
 import { downloadAndOpenFile } from '../../services/fileService';
 import { getChequeRegistrationLabel, getChequeIssuerLabel } from './ChequeItemRow';
 
@@ -94,6 +94,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
         const url = getEffectiveApiUrl(urlPath);
         const token = getAuthToken();
         const headers: Record<string, string> = {
+            ...getActorHeaders(),
             ...(options.headers as Record<string, string> || {})
         };
         if (options.body && typeof options.body === 'string' && !headers['Content-Type']) {
@@ -117,7 +118,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     receiptNo: cleanNo,
-                    currentUser: { id: currentUser.id, name: currentUser.fullName || currentUser.name }
+                    currentUser: { id: currentUser?.id, username: currentUser?.username, name: currentUser?.fullName || currentUser?.name, role: currentUser?.role }
                 })
             });
             const data = await res.json();
@@ -138,7 +139,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
         : (currentUser.role === UserRole.ADMIN || currentUser.role === UserRole.FINANCIAL || currentUser.roles?.includes('financial') || currentUser.roles?.includes('admin'));
     const isCeoOrAdmin = propsIsCeoOrAdmin !== undefined 
         ? propsIsCeoOrAdmin 
-        : (currentUser.role === UserRole.ADMIN || currentUser.role === UserRole.CEO || currentUser.role === 'CEO' || currentUser.role === 'MANAGER' || currentUser.roles?.includes('ceo') || currentUser.roles?.includes('admin'));
+        : (currentUser.role === UserRole.ADMIN || currentUser.role === UserRole.CEO || String(currentUser.role || '').toUpperCase() === 'CEO' || currentUser.roles?.includes('ceo') || currentUser.roles?.includes('admin'));
     const canDeleteReceipt = propsCanDeleteReceipt !== undefined
         ? propsCanDeleteReceipt
         : isFinancialOrAdmin;
@@ -168,7 +169,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     attachments: merged,
-                    currentUser: { id: currentUser.id, name: currentUser.name || currentUser.username }
+                    currentUser: { id: currentUser?.id, username: currentUser?.username, name: currentUser?.fullName || currentUser?.name || currentUser?.username, role: currentUser?.role }
                 })
             });
             const data = await res.json();
@@ -196,7 +197,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     attachments: currentAtts,
-                    currentUser: { id: currentUser.id, name: currentUser.name || currentUser.username }
+                    currentUser: { id: currentUser?.id, username: currentUser?.username, name: currentUser?.fullName || currentUser?.name || currentUser?.username, role: currentUser?.role }
                 })
             });
             const data = await res.json();
@@ -503,7 +504,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                 <div className="font-black text-rose-800 dark:text-rose-200">خطا در ثبت حسابداری دلکام ({receipt.companyName || 'شرکت منتخب'})</div>
                                 <div className="text-rose-700 dark:text-rose-300 mt-0.5">{receipt.dalkamError}</div>
                             </div>
-                            {onRegisterInDalkam && (
+                            {isCeoOrAdmin && onRegisterInDalkam && (
                                 <button
                                     type="button"
                                     onClick={() => onRegisterInDalkam(receipt.id)}
@@ -533,7 +534,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                                     </div>
                                 </div>
                             </div>
-                            {onApproveByCeo && (
+                            {isCeoOrAdmin && onApproveByCeo && (
                                 <button
                                     type="button"
                                     onClick={() => onApproveByCeo(receipt.id)}

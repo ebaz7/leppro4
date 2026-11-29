@@ -65,6 +65,7 @@ import * as erpPg from './backend/erp-pg-repository.js';
 import * as erpBackupMgr from './backend/erp-backup-manager.js';
 import * as corePg from './backend/core-pg-repository.js';
 import * as coreBackupMgr from './backend/core-backup-manager.js';
+import * as activityLogger from './backend/activity-logger.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -180,7 +181,7 @@ app.use(cors({
     origin: true,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'Accept', 'Cache-Control', 'Pragma'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Client-Runtime', 'X-Client-Platform', 'X-Actor-Id', 'X-Actor-Username', 'X-Actor-Name', 'X-Actor-Role', 'Accept', 'Cache-Control', 'Pragma'],
     exposedHeaders: ['Content-Disposition', 'Content-Length', 'Content-Type']
 }));
 
@@ -274,6 +275,7 @@ app.use(compression({
 // INCREASED LIMIT TO 1GB TO SUPPORT FULL SYSTEM RESTORE (Files + DB)
 app.use(express.json({ limit: '1024mb' })); 
 app.use(express.urlencoded({ limit: '1024mb', extended: true }));
+app.use(activityLogger.createActivityAuditMiddleware(dbManager));
 
 // --- ANTI-CACHE MIDDLEWARE (OPTIMIZED & SAFE AGAINST JSON/HTML CACHE COLLISION) ---
 app.use((req, res, next) => {
@@ -2913,11 +2915,46 @@ app.get(['/api/sayan/person-cheques', '/api/sayan/person-cheques/:personCode'], 
     }
 });
 
+// Helper: Enforce strict Sayan Cheque Receipt permissions on backend
+const checkSayanChequeAccess = (req, res, requiredCheck) => {
+    const db = getDb();
+    const actor = activityLogger.resolveActorFromRequest(db, req);
+    const hasUsers = Array.isArray(db.users) && db.users.length > 0;
+    if (hasUsers && !actor.foundUser) {
+        res.status(403).json({
+            success: false,
+            error: 'هویت کاربر برای انجام این عملیات تایید نشد. لطفاً صفحه را بازخوانی یا مجدداً وارد شوید.'
+        });
+        return null;
+    }
+    const perms = activityLogger.resolveSayanChequePermissions(db, actor);
+    const result = requiredCheck(perms, actor, db);
+    if (!result.allowed) {
+        res.status(403).json({
+            success: false,
+            error: result.message || 'شما مجوز لازم برای انجام این عملیات در بخش ثبت‌های سایان را ندارید.'
+        });
+        return null;
+    }
+    return { db, actor, perms };
+};
+
 // 4. Save or create Cheque Receipt Draft
 app.post(['/api/sayan/cheque-receipts', '/api/sayan/cheque-receipts/draft'], async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanRegisterCheque || perms.canAccessChequeReceipts,
+            message: 'شما مجوز ثبت رسید دریافت چک جدید را ندارید.'
+        }));
+        if (!ctx) return;
+
         const receipt = req.body.receipt || req.body;
-        const currentUser = req.body.currentUser || req.user || { name: receipt.createdByName || 'کاربر سیستم' };
+        const currentUser = {
+            id: ctx.actor.id,
+            username: ctx.actor.username,
+            name: ctx.actor.fullName,
+            role: ctx.actor.role
+        };
         if (!receipt) {
             return res.status(400).json({ success: false, error: 'اطلاعات رسید چک ارسال نشده است.' });
         }
@@ -2933,11 +2970,28 @@ app.post(['/api/sayan/cheque-receipts', '/api/sayan/cheque-receipts/draft'], asy
 app.put('/api/sayan/cheque-receipts/:id', async (req, res) => {
     try {
         const receiptId = req.params.id;
-        const currentUser = req.body?.currentUser || req.user || { id: req.body?.reviewerId, name: req.body?.reviewerName || 'کاربر' };
-        const updatePayload = req.body;
         if (!receiptId) {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
+        const ctx = checkSayanChequeAccess(req, res, (perms, actor, db) => {
+            const target = (db.sayan_cheque_receipts || []).find(r => r.id === receiptId);
+            const isCreatorPending = target?.status === 'PENDING_ACCOUNTING' && target?.createdBy?.id && String(target.createdBy.id) === String(actor.id);
+            return {
+                allowed: perms.isAdmin || perms.canSayanEditReceipt || perms.canSayanApproveAccounting || perms.canSayanFinalApprove || isCreatorPending,
+                message: 'شما مجوز ویرایش اطلاعات رسید چک را ندارید.'
+            };
+        });
+        if (!ctx) return;
+
+        const currentUser = {
+            id: ctx.actor.id,
+            username: ctx.actor.username,
+            name: ctx.actor.fullName,
+            role: ctx.actor.role
+        };
+        const updatePayload = { ...(req.body || {}) };
+        // Pure edit must NEVER advance stage or approve
+        delete updatePayload.approveForCEO;
         const updated = await sayanChequeService.updateChequeReceipt(receiptId, updatePayload, currentUser);
         res.json({ success: true, receipt: updated, message: 'تغییرات رسید در همین مرحله با موفقیت ذخیره گردید.' });
     } catch (err) {
@@ -2951,13 +3005,19 @@ app.post(['/api/sayan/cheque-receipts/:id/update-receipt-no', '/api/sayan/cheque
     try {
         const receiptId = req.params.id || req.body?.receiptId || req.body?.id;
         const newReceiptNo = req.body?.receiptNo !== undefined ? req.body?.receiptNo : req.body?.newReceiptNo;
-        const currentUser = req.body?.currentUser || req.user || { id: req.body?.reviewerId, name: req.body?.reviewerName || 'کاربر' };
         if (!receiptId) {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanEditReceipt || perms.canSayanApproveAccounting || perms.canSayanFinalApprove,
+            message: 'شما مجوز تغییر شماره رسید چک را ندارید.'
+        }));
+        if (!ctx) return;
+
         if (newReceiptNo === undefined || newReceiptNo === null || String(newReceiptNo).trim() === '') {
             return res.status(400).json({ success: false, error: 'شماره رسید جدید الزامی است.' });
         }
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
         const updated = await sayanChequeService.updateReceiptNumber(receiptId, newReceiptNo, currentUser);
         res.json({ success: true, receipt: updated, message: 'شماره رسید با موفقیت به‌روزرسانی شد.' });
     } catch (err) {
@@ -2970,10 +3030,30 @@ app.post(['/api/sayan/cheque-receipts/:id/update-receipt-no', '/api/sayan/cheque
 app.all(['/api/sayan/cheque-receipts/accounting-approve', '/api/sayan/cheque-receipts/:id/accounting-review', '/api/sayan/cheque-receipts/:id/accounting-approve'], async (req, res) => {
     try {
         const receiptId = req.params.id || req.body?.receiptId;
-        const currentUser = req.body?.currentUser || req.user || { id: req.body?.reviewerId, name: req.body?.reviewerName || 'کارشناس حسابداری' };
+        const approveForCEO = req.body?.approveForCEO === true || req.path.endsWith('/accounting-approve');
+        const ctx = checkSayanChequeAccess(req, res, (perms) => {
+            if (approveForCEO) {
+                return {
+                    allowed: perms.isAdmin || perms.canSayanApproveAccounting,
+                    message: 'شما مجوز تایید مرحله اول (تایید مالی / حسابداری رسید چک) را ندارید.'
+                };
+            }
+            return {
+                allowed: perms.isAdmin || perms.canSayanEditReceipt || perms.canSayanApproveAccounting,
+                message: 'شما مجوز ویرایش رسید چک را ندارید.'
+            };
+        });
+        if (!ctx) return;
+
+        const currentUser = {
+            id: ctx.actor.id,
+            username: ctx.actor.username,
+            name: ctx.actor.fullName,
+            fullName: ctx.actor.fullName,
+            role: ctx.actor.role
+        };
         const note = req.body?.note || req.body?.accountingNote || '';
         const updatePayload = req.body?.updatePayload || (req.body?.cheques ? req.body : null);
-        const approveForCEO = req.body?.approveForCEO === true; // Only advance to CEO if explicitly true!
         if (!receiptId) {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
@@ -2988,8 +3068,20 @@ app.all(['/api/sayan/cheque-receipts/accounting-approve', '/api/sayan/cheque-rec
 // 6. Stage 2: Final / CEO Approval & Sequential Background Sayan Registration
 app.all(['/api/sayan/cheque-receipts/approve', '/api/sayan/cheque-receipts/:id/ceo-approve', '/api/sayan/cheque-receipts/:id/approve'], async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
+            message: 'شما مجوز تایید نهایی و صدور سند رسید چک در سایان/دلکام را ندارید.'
+        }));
+        if (!ctx) return;
+
         const receiptId = req.params.id || req.body?.receiptId;
-        const currentUser = req.body?.currentUser || req.user || { id: req.body?.approverId, name: req.body?.approverName || 'مدیرعامل' };
+        const currentUser = {
+            id: ctx.actor.id,
+            username: ctx.actor.username,
+            name: ctx.actor.fullName,
+            fullName: ctx.actor.fullName,
+            role: ctx.actor.role
+        };
         const note = req.body?.note || '';
         if (!receiptId) {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
@@ -3098,6 +3190,12 @@ app.get('/api/sayan/cheque-receipts/workflow-config', (req, res) => {
 
 app.post('/api/sayan/cheque-receipts/workflow-config', (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canConfigureWorkflow,
+            message: 'شما مجوز تغییر تنظیمات فرآیند تایید رسید چک را ندارید.'
+        }));
+        if (!ctx) return;
+
         const newConfig = req.body || {};
         const saved = sayanChequeService.updateChequeWorkflowConfig(newConfig);
         res.json({ success: true, config: saved, message: 'تنظیمات فرآیند تایید و محل ثبت رسید چک با موفقیت ذخیره شد.' });
@@ -3109,8 +3207,14 @@ app.post('/api/sayan/cheque-receipts/workflow-config', (req, res) => {
 // 8. Reject / Return Cheque Receipt for Revision
 app.all(['/api/sayan/cheque-receipts/reject', '/api/sayan/cheque-receipts/:id/reject'], async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanApproveAccounting || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
+            message: 'شما مجوز رد یا عودت رسید دریافت چک را ندارید.'
+        }));
+        if (!ctx) return;
+
         const receiptId = req.params.id || req.body?.receiptId;
-        const currentUser = req.body?.currentUser || req.user || { name: req.body?.rejectedBy || 'کاربر' };
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
         const reason = req.body?.reason || req.body?.rejectReason || 'جهت بازبینی و اصلاح به حسابداری عودت داده شد.';
         const returnTo = req.body?.returnTo || 'ACCOUNTING';
         if (!receiptId) {
@@ -3139,8 +3243,14 @@ app.post('/api/sayan/cheque-receipts/dry-run', async (req, res) => {
 // 10. Register approved Cheque Receipt directly in Sayan DB
 app.post(['/api/sayan/cheque-receipts/register-in-sayan', '/api/sayan/cheque-receipts/:id/re-register'], async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
+            message: 'شما مجوز ثبت یا ثبت مجدد رسید چک در پایگاه داده سایان را ندارید.'
+        }));
+        if (!ctx) return;
+
         const receiptId = req.params.id || req.body?.receiptId;
-        const currentUser = req.body?.currentUser || req.user || { name: 'مدیر سیستم' };
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
         if (!receiptId) {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
@@ -3155,8 +3265,14 @@ app.post(['/api/sayan/cheque-receipts/register-in-sayan', '/api/sayan/cheque-rec
 // 10.0. Register / Retry Cheque Receipt in Dalkam Industrial ERP Accounting (PostgreSQL)
 app.post('/api/sayan/cheque-receipts/:id/register-dalkam', async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
+            message: 'شما مجوز ثبت یا تلاش مجدد رسید چک در حسابداری دلکام را ندارید.'
+        }));
+        if (!ctx) return;
+
         const receiptId = req.params.id || req.body?.receiptId;
-        const currentUser = req.body?.currentUser || req.user || { name: 'مدیر سیستم' };
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
         if (!receiptId) {
             return res.status(400).json({ success: false, error: 'شناسه رسید الزامی است.' });
         }
@@ -3171,9 +3287,15 @@ app.post('/api/sayan/cheque-receipts/:id/register-dalkam', async (req, res) => {
 // 10.1. Fix receipts with invalid Sanad 1 and prepare them for re-registration
 app.post(['/api/sayan/cheque-receipts/fix-invalid-sanad-one', '/api/sayan/cheque-receipts/fix-invalid-docs'], async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
+            message: 'شما مجوز اصلاح اسناد سند ۱ سایان را ندارید.'
+        }));
+        if (!ctx) return;
+
         const fiscalYear = req.body?.fiscalYear || req.query?.fiscalYear || '4';
         const autoReregister = req.body?.autoReregister === true;
-        const currentUser = req.body?.currentUser || req.user || { name: 'مدیر سیستم' };
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
         const result = await sayanChequeService.fixInvalidSanadOneReceipts(fiscalYear, autoReregister, currentUser);
         res.json({ success: true, ...result });
     } catch (err) {
@@ -3185,8 +3307,14 @@ app.post(['/api/sayan/cheque-receipts/fix-invalid-sanad-one', '/api/sayan/cheque
 // 10.2. Reset a single receipt from Sayan status for re-registration
 app.post('/api/sayan/cheque-receipts/:id/reset-sayan', async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
+            message: 'شما مجوز بازنشانی وضعیت ثبت سایان را ندارید.'
+        }));
+        if (!ctx) return;
+
         const receiptId = req.params.id || req.body?.receiptId;
-        const currentUser = req.body?.currentUser || req.user || { name: 'مدیر سیستم' };
+        const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
         const result = await sayanChequeService.resetReceiptForReRegistration(receiptId, currentUser);
         res.json({ success: true, ...result });
     } catch (err) {
@@ -3198,6 +3326,12 @@ app.post('/api/sayan/cheque-receipts/:id/reset-sayan', async (req, res) => {
 // 10.5. Sync missing Accounting Vouchers (ACT_TBL) for registered Treasury receipts
 app.post('/api/sayan/cheque-receipts/sync-accounting-docs', async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanFinalApprove || perms.canSayanApproveCeo,
+            message: 'شما مجوز همگام‌سازی اسناد حسابداری سایان را ندارید.'
+        }));
+        if (!ctx) return;
+
         const fiscalYear = req.body?.fiscalYear || req.query?.fiscalYear || '4';
         const result = await sayanChequeService.syncMissingReceiptAccountingDocs(fiscalYear);
         res.json({ success: true, ...result });
@@ -3210,6 +3344,12 @@ app.post('/api/sayan/cheque-receipts/sync-accounting-docs', async (req, res) => 
 // 11. Delete draft / cancel receipt
 app.post('/api/sayan/cheque-receipts/delete-draft', async (req, res) => {
     try {
+        const ctx = checkSayanChequeAccess(req, res, (perms) => ({
+            allowed: perms.isAdmin || perms.canSayanDeleteReceipt,
+            message: 'شما مجوز حذف کامل رسید دریافت چک را ندارید.'
+        }));
+        if (!ctx) return;
+
         const { receiptId } = req.body || {};
         const db = getDb();
         if (db.sayan_cheque_receipts) {
@@ -8148,6 +8288,25 @@ app.post('/api/login', (req, res) => {
             user.lastSeen = new Date().toISOString();
             saveDb(db);
 
+            activityLogger.recordUserActivity(dbManager, req, {
+                actor: {
+                    id: String(user.id || user._id || ''),
+                    username: String(user.username || ''),
+                    fullName: String(user.fullName || user.name || user.username || ''),
+                    role: String(user.role || '')
+                },
+                module: 'auth',
+                moduleLabel: 'احراز هویت و ورود',
+                action: 'login_success',
+                actionLabel: 'ورود موفق به سیستم',
+                actionCategory: 'auth',
+                method: 'POST',
+                path: '/api/login',
+                targetId: String(user.id || user.username || ''),
+                details: `ورود کاربر ${user.fullName || user.username}`,
+                statusCode: 200
+            });
+
             const { password, ...userWithoutPass } = user; 
             res.json(userWithoutPass); 
         } else { 
@@ -8162,11 +8321,211 @@ app.post('/api/login', (req, res) => {
             }
             loginAttempts.set(lockoutKey, currentAttempt);
 
+            activityLogger.recordUserActivity(dbManager, req, {
+                actor: {
+                    id: '',
+                    username: String(username || '').trim(),
+                    fullName: String(username || '').trim() || 'کاربر ناشناس',
+                    role: ''
+                },
+                module: 'auth',
+                moduleLabel: 'احراز هویت و ورود',
+                action: 'login_failed',
+                actionLabel: 'تلاش ناموفق برای ورود به سیستم',
+                actionCategory: 'security_denied',
+                method: 'POST',
+                path: '/api/login',
+                targetId: String(username || '').trim(),
+                details: `تلاش ناموفق با نام کاربری ${String(username || '').trim()}`,
+                statusCode: 401
+            });
+
             res.status(401).json({ error: 'نام کاربری یا کلمه عبور نادرست است' }); 
         }
     } catch (e) {
         console.error("Login Error:", e);
         res.status(500).json({ error: 'Internal Server Error' });
+    }
+});
+
+// USER ACTIVITY / AUDIT LOGS API ENDPOINTS
+app.get('/api/activity-logs', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        const hasUsers = Array.isArray(db.users) && db.users.length > 0;
+        if (hasUsers && !actor.foundUser) {
+            return res.status(403).json({ success: false, error: 'دسترسی غیرمجاز: کاربر احراز نشد.' });
+        }
+
+        const userObj = actor.foundUser;
+        if (userObj) {
+            const roleLower = String(userObj.role || '').toLowerCase();
+            const rolesLower = Array.isArray(userObj.roles) ? userObj.roles.map(r => String(r).toLowerCase()) : [];
+            const rolePerms = db.settings?.rolePermissions?.[userObj.role] || {};
+            const isAllowed =
+                userObj.isSuperAdmin === true ||
+                roleLower === 'admin' ||
+                roleLower === 'ceo' ||
+                rolesLower.includes('admin') ||
+                rolesLower.includes('ceo') ||
+                rolePerms.canManageSettings === true ||
+                userObj.canManageSettings === true;
+            if (!isAllowed) {
+                return res.status(403).json({ success: false, error: 'شما مجوز مشاهده تاریخچه فعالیت کاربران را ندارید.' });
+            }
+        }
+
+        const allLogs = Array.isArray(db.userActivityLogs) ? db.userActivityLogs : [];
+        const qUser = String(req.query.userId || '').trim();
+        const qUsername = String(req.query.username || '').trim().toLowerCase();
+        const qModule = String(req.query.module || '').trim();
+        const qCategory = String(req.query.category || '').trim();
+        const qSearch = String(req.query.search || '').trim().toLowerCase();
+        const qDateFrom = String(req.query.dateFrom || '').trim();
+        const qDateTo = String(req.query.dateTo || '').trim();
+        const limit = Math.min(Math.max(parseInt(String(req.query.limit || '150'), 10) || 150, 1), 1000);
+        const offset = Math.max(parseInt(String(req.query.offset || '0'), 10) || 0, 0);
+
+        const normDigits = (s) => String(s || '').replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).trim();
+        const normFrom = normDigits(qDateFrom);
+        const normTo = normDigits(qDateTo);
+
+        const filtered = allLogs.filter((item) => {
+            if (!item) return false;
+            if (qUser && String(item.userId || '') !== qUser && String(item.username || '').toLowerCase() !== qUser.toLowerCase()) return false;
+            if (qUsername && String(item.username || '').toLowerCase() !== qUsername) return false;
+            if (qModule && item.module !== qModule) return false;
+            if (qCategory && item.actionCategory !== qCategory) return false;
+            if (normFrom && normDigits(item.shamsiDate) < normFrom) return false;
+            if (normTo && normDigits(item.shamsiDate) > normTo) return false;
+            if (qSearch) {
+                const hay = [
+                    item.userFullName,
+                    item.username,
+                    item.userRole,
+                    item.moduleLabel,
+                    item.actionLabel,
+                    item.details,
+                    item.targetId,
+                    item.ip,
+                    item.shamsiDate,
+                    item.shamsiTime
+                ].join(' ').toLowerCase();
+                if (!hay.includes(qSearch)) return false;
+            }
+            return true;
+        });
+
+        const { shamsiDate: todayShamsi } = activityLogger.getIranDateTimeParts(Date.now());
+        let todayCount = 0;
+        let deniedCount = 0;
+        const activeUserSet = new Set();
+        const moduleCounts = {};
+        const actorOptionsMap = new Map();
+
+        for (const item of allLogs) {
+            if (!item) continue;
+            if (item.shamsiDate === todayShamsi) todayCount++;
+            if (item.actionCategory === 'security_denied' || item.actionCategory === 'delete' || item.actionCategory === 'reject_cancel') {
+                deniedCount++;
+            }
+            const uKey = item.userId || item.username || item.userFullName;
+            if (uKey) {
+                if (item.shamsiDate === todayShamsi) activeUserSet.add(uKey);
+                if (!actorOptionsMap.has(uKey)) {
+                    actorOptionsMap.set(uKey, {
+                        id: item.userId || '',
+                        username: item.username || '',
+                        fullName: item.userFullName || item.username || 'کاربر',
+                        role: item.userRole || ''
+                    });
+                }
+            }
+            if (item.module) {
+                if (!moduleCounts[item.module]) {
+                    moduleCounts[item.module] = { module: item.module, label: item.moduleLabel || item.module, count: 0 };
+                }
+                moduleCounts[item.module].count++;
+            }
+        }
+
+        res.json({
+            success: true,
+            logs: filtered.slice(offset, offset + limit),
+            total: filtered.length,
+            totalAll: allLogs.length,
+            todayShamsi,
+            summary: {
+                todayCount,
+                sensitiveCount: deniedCount,
+                activeUsersToday: activeUserSet.size
+            },
+            modules: Object.values(moduleCounts).sort((a, b) => b.count - a.count),
+            actors: Array.from(actorOptionsMap.values())
+        });
+    } catch (err) {
+        console.error('Error fetching activity logs:', err);
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.post('/api/activity-logs', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        const body = req.body || {};
+        const entry = activityLogger.recordUserActivity(dbManager, req, {
+            actor,
+            module: body.module || 'client_action',
+            moduleLabel: body.moduleLabel || 'عملیات کاربری',
+            action: body.action || 'client_event',
+            actionLabel: body.actionLabel || 'عملیات در نرم‌افزار',
+            actionCategory: body.actionCategory || 'other',
+            method: 'POST',
+            path: body.path || '/client',
+            targetId: body.targetId || '',
+            details: body.details || '',
+            statusCode: 200
+        });
+        res.json({ success: true, entry });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
+    }
+});
+
+app.delete('/api/activity-logs', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        const userObj = actor.foundUser;
+        const roleLower = String(userObj?.role || '').toLowerCase();
+        const rolesLower = Array.isArray(userObj?.roles) ? userObj.roles.map(r => String(r).toLowerCase()) : [];
+        const isAdmin = Boolean(userObj?.isSuperAdmin === true || roleLower === 'admin' || rolesLower.includes('admin'));
+        if (!isAdmin) {
+            return res.status(403).json({ success: false, error: 'فقط مدیر سیستم مجاز به پاکسازی تاریخچه فعالیت کاربران است.' });
+        }
+        const keepDays = parseInt(String(req.query.keepDays || '0'), 10);
+        if (keepDays > 0 && Array.isArray(db.userActivityLogs)) {
+            const cutoff = Date.now() - keepDays * 86400000;
+            db.userActivityLogs = db.userActivityLogs.filter(l => (l?.timestamp || 0) >= cutoff);
+        } else {
+            db.userActivityLogs = [];
+        }
+        activityLogger.recordUserActivity(dbManager, req, {
+            actor,
+            module: 'system_admin',
+            moduleLabel: 'مدیریت سیستم',
+            action: 'prune_activity_logs',
+            actionLabel: keepDays > 0 ? `پاکسازی تاریخچه قدیمی‌تر از ${keepDays} روز` : 'پاکسازی کامل تاریخچه فعالیت کاربران',
+            actionCategory: 'delete',
+            method: 'DELETE',
+            path: '/api/activity-logs',
+            statusCode: 200
+        });
+        res.json({ success: true });
+    } catch (err) {
+        res.status(500).json({ success: false, error: err.message });
     }
 });
 

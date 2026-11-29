@@ -945,8 +945,8 @@ export const AccountingReviewModal: React.FC<Props> = ({
                                 <span>{actionLoading === 'accounting_review' ? 'در حال ذخیره...' : 'ذخیره تغییرات رسید'}</span>
                             </button>
 
-                            {/* Step 1 Approval: Confirm and Send to CEO */}
-                            {receipt.status === 'PENDING_ACCOUNTING' && (
+                            {/* Step 1 Approval: Strictly requires Accounting/Financial approval permission */}
+                            {receipt.status === 'PENDING_ACCOUNTING' && isFinancialOrAdmin === true && (
                                 <button
                                     type="button"
                                     onClick={() => handleSave(true)}
@@ -958,8 +958,8 @@ export const AccountingReviewModal: React.FC<Props> = ({
                                 </button>
                             )}
 
-                            {/* Step 2 Approval: Direct CEO approval & Sayan ERP registration */}
-                            {(receipt.status === 'PENDING_CEO' || receipt.sayanError) && onApproveByCeo && (isCeoOrAdmin !== false) && (
+                            {/* Step 2 Approval: Strictly requires CEO/Final approval permission */}
+                            {(receipt.status === 'PENDING_CEO' || receipt.sayanError) && onApproveByCeo && isCeoOrAdmin === true && (
                                 <button
                                     type="button"
                                     onClick={handleSaveAndCeoApprove}

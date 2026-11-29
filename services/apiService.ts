@@ -15,6 +15,43 @@ export const getServerTime = (): number => Date.now() + serverTimeOffset;
 const AUTH_TOKEN_KEY = 'app_auth_token';
 const REFRESH_TOKEN_KEY = 'app_refresh_token';
 
+export const getClientPlatformTag = (): string => {
+    try {
+        if (Capacitor.isNativePlatform()) return 'android';
+        if (isTauriDesktop()) return 'tauri-desktop';
+        if (typeof window !== 'undefined' && (window as any).electronAPI) return 'electron-desktop';
+        if (typeof window !== 'undefined' && window.innerWidth < 768) return 'mobile-web';
+        return 'desktop-web';
+    } catch {
+        return 'web';
+    }
+};
+
+export const getActorHeaders = (): Record<string, string> => {
+    const out: Record<string, string> = {
+        'X-Client-Platform': getClientPlatformTag()
+    };
+    try {
+        if (typeof window === 'undefined') return out;
+        const rawSession = typeof sessionStorage !== 'undefined'
+            ? sessionStorage.getItem('dlkam_web_session_user')
+            : null;
+        const rawLocal = typeof localStorage !== 'undefined'
+            ? localStorage.getItem('app_current_user')
+            : null;
+        const raw = rawSession || rawLocal;
+        if (!raw) return out;
+        const user = JSON.parse(raw);
+        if (user && typeof user === 'object') {
+            if (user.id || user._id) out['X-Actor-Id'] = encodeURIComponent(String(user.id || user._id));
+            if (user.username) out['X-Actor-Username'] = encodeURIComponent(String(user.username));
+            if (user.fullName || user.name) out['X-Actor-Name'] = encodeURIComponent(String(user.fullName || user.name));
+            if (user.role) out['X-Actor-Role'] = encodeURIComponent(String(user.role));
+        }
+    } catch {}
+    return out;
+};
+
 export const getAuthToken = (): string | null => {
     try {
         return localStorage.getItem(AUTH_TOKEN_KEY);
@@ -223,6 +260,12 @@ export const installGlobalApiFetchInterceptor = () => {
             if (token && !headers.has('Authorization')) {
                 headers.set('Authorization', `Bearer ${token}`);
             }
+            const actorHeaders = getActorHeaders();
+            for (const [hk, hv] of Object.entries(actorHeaders)) {
+                if (!headers.has(hk) && hv) {
+                    headers.set(hk, hv);
+                }
+            }
 
             const updatedInit: RequestInit = {
                 ...init,
@@ -384,6 +427,7 @@ export const apiCall = async <T>(
             const token = getAuthToken();
             const requestHeaders: Record<string, string> = {
                 'Content-Type': 'application/json',
+                ...getActorHeaders(),
                 ...(typeof methodOrOptions === 'object' && methodOrOptions.headers ? methodOrOptions.headers : {})
             };
             if (token) {
