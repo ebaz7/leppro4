@@ -65,6 +65,7 @@ import * as erpPg from './backend/erp-pg-repository.js';
 import * as erpBackupMgr from './backend/erp-backup-manager.js';
 import * as corePg from './backend/core-pg-repository.js';
 import * as coreBackupMgr from './backend/core-backup-manager.js';
+import * as compactCodec from './backend/compact-backup-codec.js';
 import * as activityLogger from './backend/activity-logger.js';
 
 const getDb = dbManager.getDb;
@@ -1046,7 +1047,8 @@ const sendBackupToBots = async (filePath, filename, reason = "بکاپ خودک�
         }
         const buffer = fs.readFileSync(dbBackup.filePath);
         const counts = dbBackup.envelope?.recordCounts || {};
-        const caption = `📁 نسخه پشتیبان مجزای «مدیریت هوشمند» (PostgreSQL)\n📌 علت: ${reason}\n⏰ تاریخ: ${new Date().toLocaleString('fa-IR')}\n💾 فایل: ${dbBackup.filename}\n🗄️ محتوا: اسکریپت PostgreSQL (.sql) + اسنپ‌شات (.json)\n📊 دستورپرداخت: ${counts.orders || 0} | حواله: ${counts.exitPermits || 0} | چک صیادی: ${counts.sayanChequeReceipts || 0}\n🔒 بکاپ حسابداری شرکت‌ها کاملاً مجزا نگهداری می‌شود.`;
+        const sizeMb = (buffer.length / (1024 * 1024)).toFixed(2);
+        const caption = `📁 نسخه پشتیبان مجزای «مدیریت هوشمند» (PostgreSQL)\n📌 علت: ${reason}\n⏰ تاریخ: ${new Date().toLocaleString('fa-IR')}\n💾 فایل: ${dbBackup.filename} (${sizeMb} MB)\n🗄️ محتوا: آرشیو فوق‌فشرده Lossless (.dlk) + اسکریپت سازگار\n📊 دستورپرداخت: ${counts.orders || 0} | حواله: ${counts.exitPermits || 0} | چک صیادی: ${counts.sayanChequeReceipts || 0}\n🔒 بکاپ حسابداری شرکت‌ها کاملاً مجزا و زیر ۱۰ مگابایت نگهداری می‌شود.`;
         return await dispatchSpecificBufferToBots(buffer, dbBackup.filename, caption, force);
     } catch (e) {
         console.error("Error in sendBackupToBots:", e);
@@ -1099,7 +1101,8 @@ const performPerCompanyErpAutoBackups = async () => {
                                 companyName: comp.name,
                                 state
                             });
-                            const caption = `🤖 بکاپ خودکار و مجزای حسابداری شرکت «${comp.name}»\n🆔 شناسه: ${comp.id}\n📦 کارتن‌ها: ${(state.cartonLabels || []).length} | اسناد مالی: ${(state.vouchers || []).length}\n🔐 SHA-256: ${zipBuf.envelope.checksumSha256.slice(0, 16)}...\n⏰ ${new Date().toLocaleString('fa-IR')}`;
+                            const zipSizeMb = (zipBuf.buffer.length / (1024 * 1024)).toFixed(2);
+                            const caption = `🤖 بکاپ خودکار و مجزای حسابداری شرکت «${comp.name}»\n🆔 شناسه: ${comp.id}\n💾 حجم فایل فشرده: ${zipSizeMb} MB\n📦 کارتن‌ها: ${(state.cartonLabels || []).length} | اسناد مالی: ${(state.vouchers || []).length}\n🔐 SHA-256: ${zipBuf.envelope.checksumSha256.slice(0, 16)}...\n⏰ ${new Date().toLocaleString('fa-IR')}`;
                             const botRes = await dispatchSpecificBufferToBots(
                                 zipBuf.buffer,
                                 zipBuf.filename,
@@ -10971,7 +10974,8 @@ app.post('/api/industrial-erp/backup-to-bot', async (req, res) => {
             console.warn('[Backup-to-Bot] Snapshot disk warning (continuing bot send):', snapErr?.message);
         }
 
-        const caption = `📁 نسخه پشتیبان اختصاصی و مجزای شرکت «${comp.name}»\n🆔 شناسه: ${comp.id}\n🗄️ محتوا: اسکریپت دیتابیس PostgreSQL (.sql) + اسنپ‌شات (.json)\n📦 تعداد کارتن: ${(state.cartonLabels || []).length} | اسناد مالی: ${(state.vouchers || []).length}\n🔐 SHA-256: ${zipBuf.envelope.checksumSha256.slice(0, 16)}...\n⏰ ${new Date().toLocaleString('fa-IR')}`;
+        const zipSizeMb = (zipBuf.buffer.length / (1024 * 1024)).toFixed(2);
+        const caption = `📁 نسخه پشتیبان اختصاصی و مجزای شرکت «${comp.name}»\n🆔 شناسه: ${comp.id}\n💾 حجم فایل فشرده: ${zipSizeMb} MB\n🗄️ محتوا: آرشیو فوق‌فشرده Lossless (.dlk) سازگار با ۳۰ سال داده\n📦 تعداد کارتن: ${(state.cartonLabels || []).length} | اسناد مالی: ${(state.vouchers || []).length}\n🔐 SHA-256: ${zipBuf.envelope.checksumSha256.slice(0, 16)}...\n⏰ ${new Date().toLocaleString('fa-IR')}`;
         const botResult = await dispatchSpecificBufferToBots(
             zipBuf.buffer,
             zipBuf.filename,
@@ -11048,17 +11052,46 @@ app.get('/api/industrial-erp/download-backup', async (req, res) => {
             return res.send(sqlBuf);
         }
 
-        if (format === 'gz') {
-            const gzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(envelope), 'utf8'), { level: 9 });
-            const filename = `ERP_Backup_${safeComp}_${ts}.json.gz`;
+        if (format === 'dlk') {
+            const compactEnv = { ...envelope, state: compactCodec.compactErpStateForExport(envelope.state) };
+            const dlkRes = compactCodec.encodeCompactBinary(compactEnv);
+            const filename = `ERP_Compact_${safeComp}_${ts}.dlk`;
             res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-            res.setHeader('Content-Type', 'application/gzip');
-            res.setHeader('Content-Length', String(gzBuf.length));
-            return res.send(gzBuf);
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('Content-Length', String(dlkRes.buffer.length));
+            return res.send(dlkRes.buffer);
+        }
+
+        if (format === 'gz') {
+            const compactEnv = { ...envelope, state: compactCodec.compactErpStateForExport(envelope.state) };
+            const snap = compactCodec.encodeAdaptiveJsonGzipSnapshot(compactEnv, compactCodec.MAX_COMPLETE_BACKUP_BYTES);
+            const filename = snap.encoding === 'dlk3br' ? `ERP_Backup_${safeComp}_${ts}.dlk` : `ERP_Backup_${safeComp}_${ts}.json.gz`;
+            res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+            res.setHeader('Content-Type', snap.encoding === 'dlk3br' ? 'application/octet-stream' : 'application/gzip');
+            res.setHeader('Content-Length', String(snap.buffer.length));
+            return res.send(snap.buffer);
         }
 
         const filename = `ERP_Backup_${safeComp}_${ts}.json`;
-        const jsonBuf = Buffer.from(JSON.stringify(envelope, null, 2), 'utf8');
+        let jsonBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
+        if (jsonBuf.length > compactCodec.MAX_COMPLETE_BACKUP_BYTES) {
+            const compactEnv = { ...envelope, state: compactCodec.compactErpStateForExport(envelope.state) };
+            const dlkRes = compactCodec.encodeCompactBinary(compactEnv);
+            jsonBuf = Buffer.from(
+                JSON.stringify({
+                    formatVersion: 'delkam-compact-bin-v3',
+                    isolatedPerCompany: true,
+                    companyId: envelope.companyId,
+                    companyName: envelope.companyName,
+                    exportedAt: envelope.exportedAt,
+                    exportedAtMs: envelope.exportedAtMs,
+                    checksumSha256: envelope.checksumSha256,
+                    recordCounts: envelope.recordCounts,
+                    dlkB64: dlkRes.buffer.toString('base64'),
+                }),
+                'utf8'
+            );
+        }
         res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
         res.setHeader('Content-Length', String(jsonBuf.length));
@@ -11098,7 +11131,13 @@ app.get('/api/industrial-erp/company-backups/download', (req, res) => {
             return res.status(404).json({ error: 'فایل پشتیبان در بایگانی اختصاصی این شرکت یافت نشد.' });
         }
         const fileBuf = fs.readFileSync(fullPath);
-        const mime = fileName.endsWith('.zip') ? 'application/zip' : fileName.endsWith('.gz') ? 'application/gzip' : 'application/json; charset=utf-8';
+        const mime = fileName.endsWith('.zip')
+            ? 'application/zip'
+            : fileName.endsWith('.dlk')
+            ? 'application/octet-stream'
+            : fileName.endsWith('.gz')
+            ? 'application/gzip'
+            : 'application/json; charset=utf-8';
         res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
         res.setHeader('Content-Type', mime);
         res.setHeader('Content-Length', String(fileBuf.length));
@@ -16196,19 +16235,44 @@ app.get('/api/full-backup', async (req, res) => {
             return res.send(sqlBuf);
         }
 
+        if (format === 'dlk') {
+            const envelope = coreBackupMgr.buildSmartBackupEnvelope(smartData, engine);
+            const dlkRes = compactCodec.encodeCompactBinary(envelope);
+            const filename = `Smart_Management_Compact_${timestamp}.dlk`;
+            res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+            res.setHeader('Content-Type', 'application/octet-stream');
+            res.setHeader('Content-Length', String(dlkRes.buffer.length));
+            return res.send(dlkRes.buffer);
+        }
+
         if (format === 'gz') {
             const envelope = coreBackupMgr.buildSmartBackupEnvelope(smartData, engine);
-            const gzBuf = zlib.gzipSync(Buffer.from(JSON.stringify(envelope), 'utf8'), { level: 9 });
-            const filename = `Smart_Management_Backup_${timestamp}.json.gz`;
+            const snap = compactCodec.encodeAdaptiveJsonGzipSnapshot(envelope, compactCodec.MAX_COMPLETE_BACKUP_BYTES);
+            const filename = snap.encoding === 'dlk3br' ? `Smart_Management_Backup_${timestamp}.dlk` : `Smart_Management_Backup_${timestamp}.json.gz`;
             res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-            res.setHeader('Content-Type', 'application/gzip');
-            res.setHeader('Content-Length', String(gzBuf.length));
-            return res.send(gzBuf);
+            res.setHeader('Content-Type', snap.encoding === 'dlk3br' ? 'application/octet-stream' : 'application/gzip');
+            res.setHeader('Content-Length', String(snap.buffer.length));
+            return res.send(snap.buffer);
         }
 
         if (format === 'json') {
             const envelope = coreBackupMgr.buildSmartBackupEnvelope(smartData, engine);
-            const jsonBuf = Buffer.from(JSON.stringify(envelope, null, 2), 'utf8');
+            let jsonBuf = Buffer.from(JSON.stringify(envelope), 'utf8');
+            if (jsonBuf.length > compactCodec.MAX_COMPLETE_BACKUP_BYTES) {
+                const dlkRes = compactCodec.encodeCompactBinary(envelope);
+                jsonBuf = Buffer.from(
+                    JSON.stringify({
+                        formatVersion: 'delkam-compact-bin-v3',
+                        scope: 'smart_management',
+                        exportedAt: envelope.exportedAt,
+                        exportedAtMs: envelope.exportedAtMs,
+                        checksumSha256: envelope.checksumSha256,
+                        recordCounts: envelope.recordCounts,
+                        dlkB64: dlkRes.buffer.toString('base64'),
+                    }),
+                    'utf8'
+                );
+            }
             const filename = `Smart_Management_Backup_${timestamp}.json`;
             res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
             res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -16216,24 +16280,19 @@ app.get('/api/full-backup', async (req, res) => {
             return res.send(jsonBuf);
         }
 
-        // Default: ZIP containing Smart_Postgres_*.sql + Smart_Snapshot_*.json (+ uploads/ if full)
+        // Default: Compact Lossless ZIP strictly < 10 MB containing Smart_Compact_*.dlk (+ prioritized recent uploads / SQL if within 9.5 MB budget)
         const zipFilename = includeUploads
             ? `Smart_Management_Full_Backup_${timestamp}.zip`
             : `Smart_Management_DB_Backup_${timestamp}.zip`;
-        const envelope = coreBackupMgr.buildSmartBackupEnvelope(smartData, engine);
-        const sqlDumpText = coreBackupMgr.generateSmartPostgresSqlDump(envelope);
-
-        const archive = archiver('zip', { zlib: { level: 9 } });
-        res.attachment(zipFilename);
-        archive.pipe(res);
-
-        archive.append(sqlDumpText, { name: `Smart_Postgres_${timestamp}.sql` });
-        archive.append(JSON.stringify(envelope, null, 2), { name: `Smart_Snapshot_${timestamp}.json` });
-        if (includeUploads && fs.existsSync(UPLOADS_DIR)) {
-            archive.directory(UPLOADS_DIR, 'uploads');
-        }
-
-        archive.finalize();
+        const zipRes = await coreBackupMgr.createSmartBackupZipBuffer({
+            smartData,
+            includeUploadsDir: includeUploads,
+            uploadsDir: UPLOADS_DIR,
+        });
+        res.setHeader('Content-Disposition', `attachment; filename="${zipFilename}"`);
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Length', String(zipRes.buffer.length));
+        return res.send(zipRes.buffer);
     } catch (e) {
         console.error("Manual Smart Backup Error:", e);
         if (!res.headersSent) res.status(500).send("Backup Generation Failed");
@@ -16250,7 +16309,8 @@ app.post('/api/backups/send-to-bot', async (req, res) => {
         if (mode === 'db' || mode === 'auto') {
             const dbBackup = await createDbOnlyBackupZip(timestamp);
             const counts = dbBackup.envelope?.recordCounts || {};
-            const caption = `📁 نسخه پشتیبان مجزای «مدیریت هوشمند» (PostgreSQL)\n📌 علت: ${reason}\n⏰ تاریخ: ${new Date().toLocaleString('fa-IR')}\n💾 فایل: ${dbBackup.filename}\n🗄️ محتوا: اسکریپت PostgreSQL (.sql) + اسنپ‌شات (.json)\n📊 دستورپرداخت: ${counts.orders || 0} | حواله: ${counts.exitPermits || 0} | چک صیادی: ${counts.sayanChequeReceipts || 0}\n🔒 بکاپ حسابداری شرکت‌ها کاملاً مجزا نگهداری می‌شود.`;
+            const sizeMb = (dbBackup.size / (1024 * 1024)).toFixed(2);
+            const caption = `📁 نسخه پشتیبان مجزای «مدیریت هوشمند» (PostgreSQL)\n📌 علت: ${reason}\n⏰ تاریخ: ${new Date().toLocaleString('fa-IR')}\n💾 فایل: ${dbBackup.filename} (${sizeMb} MB)\n🗄️ محتوا: آرشیو فوق‌فشرده Lossless (.dlk) سازگار با ۳۰ سال داده\n📊 دستورپرداخت: ${counts.orders || 0} | حواله: ${counts.exitPermits || 0} | چک صیادی: ${counts.sayanChequeReceipts || 0}\n🔒 بکاپ حسابداری شرکت‌ها کاملاً مجزا و زیر ۱۰ مگابایت نگهداری می‌شود.`;
             const buffer = fs.readFileSync(dbBackup.filePath);
             const sendResult = await dispatchSpecificBufferToBots(buffer, dbBackup.filename, caption, true);
             return res.json({

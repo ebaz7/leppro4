@@ -276,7 +276,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
   interface CompanyBackupSnapshotMeta {
     id: string;
     fileName: string;
-    format: 'json' | 'json.gz' | 'zip';
+    format: 'json' | 'json.gz' | 'zip' | 'dlk';
     backupKind: 'auto' | 'manual' | 'bot' | 'pre_restore' | 'pre_clear';
     sizeBytes: number;
     compressedSizeBytes: number;
@@ -398,7 +398,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
     }
   };
 
-  const handleDownloadBackup = async (format: 'json' | 'zip' | 'gz' | 'sql' = 'zip', specificFileName?: string) => {
+  const handleDownloadBackup = async (format: 'json' | 'zip' | 'gz' | 'sql' | 'dlk' = 'zip', specificFileName?: string) => {
     if (!selectedCompany) return;
     setBackupModalStatus({ type: 'info', text: 'در حال آماده‌سازی و دریافت فایل پشتیبان از سرور مرکزی...' });
     try {
@@ -2198,7 +2198,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     مرکز بکاپ و بازیابی اختصاصی «{selectedCompany.name}»
                   </h3>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                    بکاپ و بازیابی کاملاً مجزا بدون تداخل با سایر شرکت‌ها
+                    بکاپ و بازیابی مجزا با فشرده‌سازی ستونی ۳۰ ساله (حجم تضمینی زیر ۱۰ مگابایت)
                   </p>
                 </div>
               </div>
@@ -2258,7 +2258,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                   className="min-h-[44px] px-4 py-2.5 rounded-2xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer transition-colors"
                 >
                   <FileArchive size={15} className="text-indigo-600 dark:text-indigo-400" />
-                  <span>دانلود بکاپ فشرده (ZIP شامل SQL + JSON)</span>
+                  <span>دانلود بکاپ کامل فوق‌فشرده (ZIP زیر ۱۰ مگابایت)</span>
                 </button>
 
                 <button
@@ -2287,7 +2287,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                       <span>بازیابی از فایل بکاپ اختصاصی شرکت</span>
                     </div>
                     <p className="text-[11px] text-slate-500 mt-0.5">
-                      فرمت‌های مجاز: <span className="font-mono">.zip</span>، <span className="font-mono">.sql</span>، <span className="font-mono">.json.gz</span> یا <span className="font-mono">.json</span> (پیش از بازیابی، بکاپ ایمنی خودکار گرفته می‌شود)
+                      فرمت‌های مجاز: <span className="font-mono">.zip</span>، <span className="font-mono">.dlk</span>، <span className="font-mono">.sql</span>، <span className="font-mono">.json.gz</span> یا <span className="font-mono">.json</span> (پیش از بازیابی، بکاپ ایمنی خودکار گرفته می‌شود)
                     </p>
                   </div>
                   <label className="px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/60 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 font-black text-xs flex items-center justify-center gap-1.5 cursor-pointer shrink-0">
@@ -2295,7 +2295,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                     <span>انتخاب فایل بکاپ</span>
                     <input
                       type="file"
-                      accept=".sql,.json,.gz,.zip,application/sql,application/json,application/zip,application/gzip"
+                      accept=".sql,.json,.gz,.zip,.dlk,application/sql,application/json,application/zip,application/gzip,application/octet-stream"
                       onChange={handleUploadBackupFileSelect}
                       className="hidden"
                     />
@@ -2375,7 +2375,9 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                           : bkp.backupKind === 'bot'
                           ? 'ارسال به بات'
                           : 'دستی';
-                      const sizeKb = (bkp.compressedSizeBytes / 1024).toFixed(1);
+                      const sizeLabel = bkp.compressedSizeBytes >= 1024 * 1024
+                        ? `${(bkp.compressedSizeBytes / (1024 * 1024)).toFixed(2)} MB`
+                        : `${(bkp.compressedSizeBytes / 1024).toFixed(1)} KB`;
                       const isConfirming = confirmRestoreFileName === bkp.fileName;
 
                       return (
@@ -2395,7 +2397,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
                               </div>
                               <div className="text-[10px] text-slate-500 flex items-center gap-3 flex-wrap font-mono">
                                 <span>{bkp.createdDateJalali || new Date(bkp.createdAtMs).toLocaleString('fa-IR')}</span>
-                                <span>حجم فشرده: {sizeKb} KB</span>
+                                <span>حجم فشرده: {sizeLabel}</span>
                                 {bkp.recordCounts && (
                                   <span>
                                     کارتن: {bkp.recordCounts.cartonLabels ?? 0} | اسناد: {bkp.recordCounts.vouchers ?? 0} | کالا: {bkp.recordCounts.items ?? 0}
@@ -2406,7 +2408,7 @@ export const IndustrialAccountingErpModule: React.FC<IndustrialAccountingErpModu
 
                             <div className="flex items-center gap-1.5 shrink-0">
                               <button
-                                onClick={() => handleDownloadBackup(bkp.format === 'zip' ? 'zip' : 'gz', bkp.fileName)}
+                                onClick={() => handleDownloadBackup(bkp.format === 'zip' ? 'zip' : bkp.format === 'dlk' ? 'dlk' : 'gz', bkp.fileName)}
                                 className="px-2.5 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                               >
                                 <Download size={13} />

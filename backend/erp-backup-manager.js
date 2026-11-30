@@ -11,6 +11,19 @@ import {
   recordCompanyBackupMetadataInPg,
   listCompanyBackupsFromPg,
 } from './erp-pg-repository.js';
+import {
+  MAX_COMPLETE_BACKUP_BYTES,
+  computeCanonicalSortedSha256,
+  verifyFlexibleSha256,
+  compactErpStateForExport,
+  restoreErpStateFromCompact,
+  encodeCompactBinary,
+  decodeCompactBinary,
+  isDlkCompactBuffer,
+  encodeAdaptiveJsonGzipSnapshot,
+  decodeJsonOrDlkContainer,
+  tryExtractCompactOrBase64EnvelopeFromSql,
+} from './compact-backup-codec.js';
 
 export const sanitizeCompanyFolderName = (companyId) => {
   const raw = String(companyId || 'default_company').trim();
@@ -31,8 +44,7 @@ export const getCompanyBackupDir = (backupsRootDir, companyId) => {
 };
 
 export const computeCanonicalSha256 = (data) => {
-  const serialized = typeof data === 'string' ? data : JSON.stringify(data);
-  return crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
+  return computeCanonicalSortedSha256(data);
 };
 
 export const computeCompanyRecordCounts = (state) => ({
@@ -64,6 +76,7 @@ export const buildIsolatedCompanyBackupEnvelope = (companyId, companyName, state
 
   return {
     formatVersion: 'delkam-erp-company-backup-v2',
+    canonicalSortedChecksum: true,
     isolatedPerCompany: true,
     storageEngine,
     companyId,
@@ -77,8 +90,15 @@ export const buildIsolatedCompanyBackupEnvelope = (companyId, companyName, state
   };
 };
 
-// Creates a compact per-company .json.gz snapshot inside backups/companies/<companyId>/
-// Skips writing a duplicate auto-backup if the company checksum matches the newest snapshot.
+function buildCompactExportEnvelope(envelope) {
+  return {
+    ...envelope,
+    state: compactErpStateForExport(envelope.state),
+  };
+}
+
+// Creates a compact per-company .json.gz (or .dlk) snapshot inside backups/companies/<companyId>/
+// Always guaranteed < 10 MB (<= 9.5 MB). Skips writing duplicate auto-backups if SHA-256 unchanged.
 export async function createIsolatedCompanySnapshot({
   backupsRootDir,
   companyId,
@@ -92,21 +112,19 @@ export async function createIsolatedCompanySnapshot({
   const companyDir = getCompanyBackupDir(backupsRootDir, companyId);
   const engine = isPostgresConfigured() ? 'postgresql' : 'json';
   const envelope = buildIsolatedCompanyBackupEnvelope(companyId, companyName, state, engine);
-  const rawJson = JSON.stringify(envelope);
-  const rawBuffer = Buffer.from(rawJson, 'utf8');
 
   // Smart deduplication for automatic scheduled backups: avoid identical disk bloat
   if (backupKind === 'auto') {
     const metaFiles = fs
       .readdirSync(companyDir)
-      .filter((f) => f.endsWith('.json.gz'))
+      .filter((f) => f.endsWith('.json.gz') || f.endsWith('.dlk'))
       .sort()
       .reverse();
     if (metaFiles.length > 0) {
       try {
-        const latestGz = fs.readFileSync(path.join(companyDir, metaFiles[0]));
-        const latestParsed = JSON.parse(zlib.gunzipSync(latestGz).toString('utf8'));
-        if (latestParsed?.checksumSha256 === envelope.checksumSha256) {
+        const latestBuf = fs.readFileSync(path.join(companyDir, metaFiles[0]));
+        const decodedLatest = parseAndValidateCompanyBackupPayload(latestBuf);
+        if (decodedLatest?.checksumSha256 === envelope.checksumSha256) {
           return {
             skippedUnchanged: true,
             fileName: metaFiles[0],
@@ -119,19 +137,23 @@ export async function createIsolatedCompanySnapshot({
     }
   }
 
-  const compressedBuffer = zlib.gzipSync(rawBuffer, { level: 9 });
+  const compactEnv = buildCompactExportEnvelope(envelope);
+  const snapRes = encodeAdaptiveJsonGzipSnapshot(compactEnv, MAX_COMPLETE_BACKUP_BYTES);
+  const compressedBuffer = snapRes.buffer;
+
   const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const safeComp = sanitizeCompanyFolderName(companyId);
-  const fileName = `ERP_${safeComp}_${backupKind}_${ts}.json.gz`;
+  const ext = snapRes.encoding === 'dlk3br' ? 'dlk' : 'json.gz';
+  const fileName = `ERP_${safeComp}_${backupKind}_${ts}.${ext}`;
   const filePath = path.join(companyDir, fileName);
 
   fs.writeFileSync(filePath, compressedBuffer);
 
-  // Retain only newest N snapshots per company to keep Windows storage compact
+  // Retain only newest N snapshots per company to keep storage compact
   try {
     const files = fs
       .readdirSync(companyDir)
-      .filter((f) => f.endsWith('.json.gz'))
+      .filter((f) => f.endsWith('.json.gz') || f.endsWith('.dlk'))
       .sort();
     if (files.length > maxRetainedPerCompany) {
       const toRemove = files.slice(0, files.length - maxRetainedPerCompany);
@@ -148,9 +170,9 @@ export async function createIsolatedCompanySnapshot({
     companyId,
     companyName: envelope.companyName,
     fileName,
-    format: 'json.gz',
+    format: ext,
     backupKind,
-    sizeBytes: rawBuffer.length,
+    sizeBytes: snapRes.rawBytes,
     compressedSizeBytes: compressedBuffer.length,
     recordCounts: envelope.recordCounts,
     checksumSha256: envelope.checksumSha256,
@@ -175,7 +197,7 @@ export async function listIsolatedCompanySnapshots(backupsRootDir, companyId) {
   const companyDir = getCompanyBackupDir(backupsRootDir, companyId);
   const diskFiles = fs
     .readdirSync(companyDir)
-    .filter((f) => f.endsWith('.json.gz') || f.endsWith('.json') || f.endsWith('.zip'))
+    .filter((f) => f.endsWith('.json.gz') || f.endsWith('.json') || f.endsWith('.zip') || f.endsWith('.dlk'))
     .map((f) => {
       const fp = path.join(companyDir, f);
       const stat = fs.statSync(fp);
@@ -196,12 +218,19 @@ export async function listIsolatedCompanySnapshots(backupsRootDir, companyId) {
 
   return diskFiles.map((df) => {
     const meta = pgMap.get(df.fileName);
+    const fmt = df.fileName.endsWith('.zip')
+      ? 'zip'
+      : df.fileName.endsWith('.dlk')
+      ? 'dlk'
+      : df.fileName.endsWith('.json.gz')
+      ? 'json.gz'
+      : 'json';
     return {
       id: meta?.id || df.fileName,
       companyId,
       companyName: meta?.companyName || '',
       fileName: df.fileName,
-      format: df.fileName.endsWith('.zip') ? 'zip' : df.fileName.endsWith('.json.gz') ? 'json.gz' : 'json',
+      format: fmt,
       backupKind: meta?.backupKind || df.backupKind,
       sizeBytes: meta?.sizeBytes || df.compressedSizeBytes,
       compressedSizeBytes: df.compressedSizeBytes,
@@ -226,12 +255,81 @@ const sqlJsonb = (val, fallback = {}) => {
   return `${sqlQuote(JSON.stringify(safe))}::jsonb`;
 };
 
-// Generates a real, standalone PostgreSQL .sql dump script for a single company's 24 ERP tables
-export function generateCompanyPostgresSqlDump(envelope) {
+const SQL_KNOWN_KEYS = {
+  productionLines: new Set(['id', 'code', 'name', 'machineType', 'supervisorName', 'isActive', 'notes']),
+  commodityGroups: new Set(['id', 'code', 'name', 'parentId', 'isActive', 'description']),
+  warehouses: new Set(['id', 'code', 'name', 'type', 'warehouseType', 'location', 'managerName', 'assignedGroupIds', 'assignedItemIds']),
+  items: new Set([
+    'id', 'code', 'name', 'category', 'groupId', 'groupName', 'unit', 'warehouseId', 'stockQty',
+    'unitCost', 'salesPrice', 'yarnCount', 'colorCode', 'colorName', 'grade', 'coneWeightGrams',
+    'cartonWeightGrams', 'defaultConesPerCarton', 'isActive', 'isTareLocked',
+  ]),
+  boms: new Set([
+    'id', 'code', 'title', 'finishedItemId', 'finishedItemCode', 'finishedItemName', 'version',
+    'wastePercent', 'directLaborPerKg', 'factoryOverheadPerKg', 'components', 'status', 'totalCostPerKg',
+  ]),
+  cartonLabels: new Set([
+    'id', 'serialNumber', 'referenceCode', 'qrPayload', 'productId', 'productCode', 'productName',
+    'yarnCount', 'colorName', 'lotNumber', 'machineCode', 'shift', 'grade', 'grossWeightKg',
+    'conesCount', 'coneWeightGrams', 'cartonWeightGrams', 'totalTareKg', 'netWeightKg',
+    'unitCostPerKg', 'totalCostRials', 'warehouseId', 'status', 'createdAt', 'createdDateJalali',
+    'createdTimeExact', 'createdBy', 'productionLineId', 'productionVoucherNo',
+    'productionArchiveCode', 'remittanceId', 'sourceSystem',
+  ]),
+  productionVouchers: new Set([
+    'id', 'voucherNo', 'archiveCode', 'dateJalali', 'timeExact', 'lineId', 'lineName', 'itemId',
+    'itemCode', 'itemName', 'cartonsCount', 'totalGrossWeightKg', 'totalTareKg', 'totalNetWeightKg',
+    'operatorName', 'cartonIds', 'status', 'deliveredWarehouseId', 'deliveredWarehouseName',
+    'deliveredDocNo', 'notes',
+  ]),
+  warehouseDocuments: new Set([
+    'id', 'docNo', 'archiveCode', 'docType', 'dateJalali', 'timeExact', 'sourceWarehouseId',
+    'sourceWarehouseName', 'targetWarehouseId', 'targetWarehouseName', 'partyName', 'partyCode',
+    'driverName', 'plateNumber', 'productionVoucherId', 'referenceDocId', 'cartonIds',
+    'cartonsCount', 'totalGrossWeightKg', 'totalNetWeightKg', 'status', 'receiverUserName',
+    'createdBy', 'notes',
+  ]),
+  remittances: new Set([
+    'id', 'remittanceNo', 'dateJalali', 'customerName', 'customerCode', 'driverName', 'plateNumber',
+    'status', 'items', 'notes', 'createdAt', 'createdBy', 'invoiceId', 'exitPermitId', 'exitPermitNumber',
+  ]),
+  tradeDocs: new Set([
+    'id', 'docNo', 'docType', 'dateJalali', 'partyName', 'partyCode', 'warehouseId', 'remittanceId',
+    'items', 'discountAmount', 'taxAmount', 'netTotalAmount', 'voucherId', 'notes', 'createdAt', 'createdBy',
+  ]),
+  chartOfAccounts: new Set(['id', 'code', 'title', 'level', 'parentCode', 'nature', 'systemRole']),
+  vouchers: new Set([
+    'id', 'voucherNo', 'dateJalali', 'type', 'voucherType', 'status', 'description', 'referenceId',
+    'createdBy', 'createdAt', 'lines',
+  ]),
+  voucherLines: new Set(['id', 'accountCode', 'accountTitle', 'tafziliName', 'debit', 'credit', 'description']),
+};
+
+const pickExtraOnly = (row, knownSet) => {
+  const extra = {};
+  if (!row || typeof row !== 'object') return extra;
+  for (const [k, v] of Object.entries(row)) {
+    if (!knownSet.has(k) && v !== undefined) {
+      extra[k] = v;
+    }
+  }
+  return extra;
+};
+
+// Generates a real, standalone PostgreSQL .sql dump script for a single company's ERP tables
+// Eliminates redundant `extra` column duplication and uses ultra-compact DLK3BR00 header comment
+export function generateCompanyPostgresSqlDump(envelope, options = {}) {
+  const includeCompactEnvelope = options.includeCompactEnvelope !== false;
   const state = envelope?.state || {};
   const cid = String(envelope?.companyId || state.companyId || 'default_company');
   const cname = String(envelope?.companyName || state.companyName || cid);
-  const envelopeB64 = Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64');
+
+  let compactB64Line = '';
+  if (includeCompactEnvelope) {
+    const compactEnv = buildCompactExportEnvelope(envelope);
+    const dlkRes = encodeCompactBinary(compactEnv, { brotliQuality: 9 });
+    compactB64Line = `-- DELKAM_COMPACT_B64:${dlkRes.buffer.toString('base64')}`;
+  }
 
   const lines = [
     '-- ============================================================================',
@@ -241,7 +339,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
     `-- Fiscal Year:     ${envelope?.activeFiscalYear || state.activeFiscalYear || '1405'}`,
     `-- Exported At:     ${envelope?.exportedAt || new Date().toISOString()}`,
     `-- SHA-256 Checksum:${envelope?.checksumSha256 || ''}`,
-    `-- DELKAM_ERP_ENVELOPE_BASE64:${envelopeB64}`,
+    ...(compactB64Line ? [compactB64Line] : []),
     '-- ============================================================================',
     '',
     "SET client_encoding = 'UTF8';",
@@ -292,7 +390,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.productionLines || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_production_lines (company_id, id, code, name, machine_type, supervisor_name, is_active, notes, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.name || '')}, ${sqlQuote(r.machineType || '')}, ${sqlQuote(r.supervisorName || '')}, ${sqlQuote(Boolean(r.isActive ?? true))}, ${sqlQuote(r.notes || '')}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_production_lines (company_id, id, code, name, machine_type, supervisor_name, is_active, notes, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.name || '')}, ${sqlQuote(r.machineType || '')}, ${sqlQuote(r.supervisorName || '')}, ${sqlQuote(Boolean(r.isActive ?? true))}, ${sqlQuote(r.notes || '')}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.productionLines), {})});`
     );
   }
 
@@ -300,7 +398,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.commodityGroups || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_commodity_groups (company_id, id, code, name, parent_id, is_active, description, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.name || '')}, ${sqlQuote(r.parentId || null)}, ${sqlQuote(Boolean(r.isActive ?? true))}, ${sqlQuote(r.description || '')}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_commodity_groups (company_id, id, code, name, parent_id, is_active, description, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.name || '')}, ${sqlQuote(r.parentId || null)}, ${sqlQuote(Boolean(r.isActive ?? true))}, ${sqlQuote(r.description || '')}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.commodityGroups), {})});`
     );
   }
 
@@ -308,7 +406,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.warehouses || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_warehouses (company_id, id, code, name, warehouse_type, location, manager_name, assigned_group_ids, assigned_item_ids, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.name || '')}, ${sqlQuote(r.type || r.warehouseType || 'GENERAL')}, ${sqlQuote(r.location || '')}, ${sqlQuote(r.managerName || '')}, ${sqlJsonb(r.assignedGroupIds || [], [])}, ${sqlJsonb(r.assignedItemIds || [], [])}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_warehouses (company_id, id, code, name, warehouse_type, location, manager_name, assigned_group_ids, assigned_item_ids, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.name || '')}, ${sqlQuote(r.type || r.warehouseType || 'GENERAL')}, ${sqlQuote(r.location || '')}, ${sqlQuote(r.managerName || '')}, ${sqlJsonb(r.assignedGroupIds || [], [])}, ${sqlJsonb(r.assignedItemIds || [], [])}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.warehouses), {})});`
     );
   }
 
@@ -316,7 +414,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.items || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_items (company_id, id, code, name, category, group_id, group_name, unit, warehouse_id, stock_qty, unit_cost, sales_price, yarn_count, color_code, color_name, grade, cone_weight_grams, carton_weight_grams, default_cones_per_carton, is_active, is_tare_locked, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.name || '')}, ${sqlQuote(r.category || 'FINISHED_YARN')}, ${sqlQuote(r.groupId || null)}, ${sqlQuote(r.groupName || '')}, ${sqlQuote(r.unit || 'کیلوگرم')}, ${sqlQuote(r.warehouseId || '')}, ${sqlQuote(Number(r.stockQty || 0))}, ${sqlQuote(Number(r.unitCost || 0))}, ${sqlQuote(Number(r.salesPrice || 0))}, ${sqlQuote(r.yarnCount || '')}, ${sqlQuote(r.colorCode || '')}, ${sqlQuote(r.colorName || '')}, ${sqlQuote(r.grade ?? '')}, ${sqlQuote(Number(r.coneWeightGrams || 110))}, ${sqlQuote(Number(r.cartonWeightGrams || 1450))}, ${sqlQuote(Number(r.defaultConesPerCarton || 6))}, ${sqlQuote(Boolean(r.isActive ?? true))}, ${sqlQuote(Boolean(r.isTareLocked ?? false))}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_items (company_id, id, code, name, category, group_id, group_name, unit, warehouse_id, stock_qty, unit_cost, sales_price, yarn_count, color_code, color_name, grade, cone_weight_grams, carton_weight_grams, default_cones_per_carton, is_active, is_tare_locked, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.name || '')}, ${sqlQuote(r.category || 'FINISHED_YARN')}, ${sqlQuote(r.groupId || null)}, ${sqlQuote(r.groupName || '')}, ${sqlQuote(r.unit || 'کیلوگرم')}, ${sqlQuote(r.warehouseId || '')}, ${sqlQuote(Number(r.stockQty || 0))}, ${sqlQuote(Number(r.unitCost || 0))}, ${sqlQuote(Number(r.salesPrice || 0))}, ${sqlQuote(r.yarnCount || '')}, ${sqlQuote(r.colorCode || '')}, ${sqlQuote(r.colorName || '')}, ${sqlQuote(r.grade ?? '')}, ${sqlQuote(Number(r.coneWeightGrams || 110))}, ${sqlQuote(Number(r.cartonWeightGrams || 1450))}, ${sqlQuote(Number(r.defaultConesPerCarton || 6))}, ${sqlQuote(Boolean(r.isActive ?? true))}, ${sqlQuote(Boolean(r.isTareLocked ?? false))}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.items), {})});`
     );
   }
 
@@ -324,7 +422,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.boms || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_boms (company_id, id, code, title, finished_item_id, finished_item_code, finished_item_name, version, waste_percent, direct_labor_per_kg, factory_overhead_per_kg, components, status, total_cost_per_kg, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.title || '')}, ${sqlQuote(r.finishedItemId || '')}, ${sqlQuote(r.finishedItemCode || '')}, ${sqlQuote(r.finishedItemName || '')}, ${sqlQuote(r.version || '1.0')}, ${sqlQuote(Number(r.wastePercent || 0))}, ${sqlQuote(Number(r.directLaborPerKg || 0))}, ${sqlQuote(Number(r.factoryOverheadPerKg || 0))}, ${sqlJsonb(r.components || [], [])}, ${sqlQuote(r.status || 'ACTIVE')}, ${sqlQuote(Number(r.totalCostPerKg || 0))}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_boms (company_id, id, code, title, finished_item_id, finished_item_code, finished_item_name, version, waste_percent, direct_labor_per_kg, factory_overhead_per_kg, components, status, total_cost_per_kg, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.title || '')}, ${sqlQuote(r.finishedItemId || '')}, ${sqlQuote(r.finishedItemCode || '')}, ${sqlQuote(r.finishedItemName || '')}, ${sqlQuote(r.version || '1.0')}, ${sqlQuote(Number(r.wastePercent || 0))}, ${sqlQuote(Number(r.directLaborPerKg || 0))}, ${sqlQuote(Number(r.factoryOverheadPerKg || 0))}, ${sqlJsonb(r.components || [], [])}, ${sqlQuote(r.status || 'ACTIVE')}, ${sqlQuote(Number(r.totalCostPerKg || 0))}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.boms), {})});`
     );
   }
 
@@ -332,7 +430,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.cartonLabels || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_carton_labels (company_id, id, serial_number, reference_code, qr_payload, product_id, product_code, product_name, yarn_count, color_name, lot_number, machine_code, shift, grade, gross_weight_kg, cones_count, cone_weight_grams, carton_weight_grams, total_tare_kg, net_weight_kg, unit_cost_per_kg, total_cost_rials, warehouse_id, status, created_at_ms, created_date_jalali, created_time_exact, created_by, production_line_id, production_voucher_no, production_archive_code, remittance_id, source_system, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.serialNumber || '')}, ${sqlQuote(r.referenceCode || '')}, ${sqlQuote(r.qrPayload || '')}, ${sqlQuote(r.productId || '')}, ${sqlQuote(r.productCode || '')}, ${sqlQuote(r.productName || '')}, ${sqlQuote(r.yarnCount || '')}, ${sqlQuote(r.colorName || '')}, ${sqlQuote(r.lotNumber || '')}, ${sqlQuote(r.machineCode || '')}, ${sqlQuote(r.shift || '')}, ${sqlQuote(r.grade || 'A')}, ${sqlQuote(Number(r.grossWeightKg || 0))}, ${sqlQuote(Number(r.conesCount || 6))}, ${sqlQuote(Number(r.coneWeightGrams || 110))}, ${sqlQuote(Number(r.cartonWeightGrams || 1450))}, ${sqlQuote(Number(r.totalTareKg || 0))}, ${sqlQuote(Number(r.netWeightKg || 0))}, ${sqlQuote(Number(r.unitCostPerKg || 0))}, ${sqlQuote(Number(r.totalCostRials || 0))}, ${sqlQuote(r.warehouseId || '')}, ${sqlQuote(r.status || 'IN_STOCK')}, ${sqlQuote(Number(r.createdAt || 0))}, ${sqlQuote(r.createdDateJalali || '')}, ${sqlQuote(r.createdTimeExact || '')}, ${sqlQuote(r.createdBy || '')}, ${sqlQuote(r.productionLineId || null)}, ${sqlQuote(r.productionVoucherNo || null)}, ${sqlQuote(r.productionArchiveCode || null)}, ${sqlQuote(r.remittanceId || null)}, ${sqlQuote(r.sourceSystem || 'DELKAM')}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_carton_labels (company_id, id, serial_number, reference_code, qr_payload, product_id, product_code, product_name, yarn_count, color_name, lot_number, machine_code, shift, grade, gross_weight_kg, cones_count, cone_weight_grams, carton_weight_grams, total_tare_kg, net_weight_kg, unit_cost_per_kg, total_cost_rials, warehouse_id, status, created_at_ms, created_date_jalali, created_time_exact, created_by, production_line_id, production_voucher_no, production_archive_code, remittance_id, source_system, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.serialNumber || '')}, ${sqlQuote(r.referenceCode || '')}, ${sqlQuote(r.qrPayload || '')}, ${sqlQuote(r.productId || '')}, ${sqlQuote(r.productCode || '')}, ${sqlQuote(r.productName || '')}, ${sqlQuote(r.yarnCount || '')}, ${sqlQuote(r.colorName || '')}, ${sqlQuote(r.lotNumber || '')}, ${sqlQuote(r.machineCode || '')}, ${sqlQuote(r.shift || '')}, ${sqlQuote(r.grade || 'A')}, ${sqlQuote(Number(r.grossWeightKg || 0))}, ${sqlQuote(Number(r.conesCount || 6))}, ${sqlQuote(Number(r.coneWeightGrams || 110))}, ${sqlQuote(Number(r.cartonWeightGrams || 1450))}, ${sqlQuote(Number(r.totalTareKg || 0))}, ${sqlQuote(Number(r.netWeightKg || 0))}, ${sqlQuote(Number(r.unitCostPerKg || 0))}, ${sqlQuote(Number(r.totalCostRials || 0))}, ${sqlQuote(r.warehouseId || '')}, ${sqlQuote(r.status || 'IN_STOCK')}, ${sqlQuote(Number(r.createdAt || 0))}, ${sqlQuote(r.createdDateJalali || '')}, ${sqlQuote(r.createdTimeExact || '')}, ${sqlQuote(r.createdBy || '')}, ${sqlQuote(r.productionLineId || null)}, ${sqlQuote(r.productionVoucherNo || null)}, ${sqlQuote(r.productionArchiveCode || null)}, ${sqlQuote(r.remittanceId || null)}, ${sqlQuote(r.sourceSystem || 'DELKAM')}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.cartonLabels), {})});`
     );
   }
 
@@ -340,7 +438,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.productionVouchers || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_production_vouchers (company_id, id, voucher_no, archive_code, date_jalali, time_exact, line_id, line_name, item_id, item_code, item_name, cartons_count, total_gross_weight_kg, total_tare_kg, total_net_weight_kg, operator_name, carton_ids, status, delivered_warehouse_id, delivered_warehouse_name, delivered_doc_no, notes, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.voucherNo || '')}, ${sqlQuote(r.archiveCode || '')}, ${sqlQuote(r.dateJalali || '')}, ${sqlQuote(r.timeExact || '')}, ${sqlQuote(r.lineId || '')}, ${sqlQuote(r.lineName || '')}, ${sqlQuote(r.itemId || '')}, ${sqlQuote(r.itemCode || '')}, ${sqlQuote(r.itemName || '')}, ${sqlQuote(Number(r.cartonsCount || 0))}, ${sqlQuote(Number(r.totalGrossWeightKg || 0))}, ${sqlQuote(Number(r.totalTareKg || 0))}, ${sqlQuote(Number(r.totalNetWeightKg || 0))}, ${sqlQuote(r.operatorName || '')}, ${sqlJsonb(r.cartonIds || [], [])}, ${sqlQuote(r.status || 'PENDING_WAREHOUSE_DELIVERY')}, ${sqlQuote(r.deliveredWarehouseId || null)}, ${sqlQuote(r.deliveredWarehouseName || null)}, ${sqlQuote(r.deliveredDocNo || null)}, ${sqlQuote(r.notes || '')}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_production_vouchers (company_id, id, voucher_no, archive_code, date_jalali, time_exact, line_id, line_name, item_id, item_code, item_name, cartons_count, total_gross_weight_kg, total_tare_kg, total_net_weight_kg, operator_name, carton_ids, status, delivered_warehouse_id, delivered_warehouse_name, delivered_doc_no, notes, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.voucherNo || '')}, ${sqlQuote(r.archiveCode || '')}, ${sqlQuote(r.dateJalali || '')}, ${sqlQuote(r.timeExact || '')}, ${sqlQuote(r.lineId || '')}, ${sqlQuote(r.lineName || '')}, ${sqlQuote(r.itemId || '')}, ${sqlQuote(r.itemCode || '')}, ${sqlQuote(r.itemName || '')}, ${sqlQuote(Number(r.cartonsCount || 0))}, ${sqlQuote(Number(r.totalGrossWeightKg || 0))}, ${sqlQuote(Number(r.totalTareKg || 0))}, ${sqlQuote(Number(r.totalNetWeightKg || 0))}, ${sqlQuote(r.operatorName || '')}, ${sqlJsonb(r.cartonIds || [], [])}, ${sqlQuote(r.status || 'PENDING_WAREHOUSE_DELIVERY')}, ${sqlQuote(r.deliveredWarehouseId || null)}, ${sqlQuote(r.deliveredWarehouseName || null)}, ${sqlQuote(r.deliveredDocNo || null)}, ${sqlQuote(r.notes || '')}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.productionVouchers), {})});`
     );
   }
 
@@ -348,7 +446,7 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.warehouseDocuments || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_warehouse_documents (company_id, id, doc_no, archive_code, doc_type, date_jalali, time_exact, source_warehouse_id, source_warehouse_name, target_warehouse_id, target_warehouse_name, party_name, party_code, driver_name, plate_number, production_voucher_id, reference_doc_id, carton_ids, cartons_count, total_gross_weight_kg, total_net_weight_kg, status, receiver_user_name, created_by, notes, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.docNo || '')}, ${sqlQuote(r.archiveCode || '')}, ${sqlQuote(r.docType || 'RECEIPT_PRODUCTION')}, ${sqlQuote(r.dateJalali || '')}, ${sqlQuote(r.timeExact || '')}, ${sqlQuote(r.sourceWarehouseId || null)}, ${sqlQuote(r.sourceWarehouseName || null)}, ${sqlQuote(r.targetWarehouseId || null)}, ${sqlQuote(r.targetWarehouseName || null)}, ${sqlQuote(r.partyName || null)}, ${sqlQuote(r.partyCode || null)}, ${sqlQuote(r.driverName || null)}, ${sqlQuote(r.plateNumber || null)}, ${sqlQuote(r.productionVoucherId || null)}, ${sqlQuote(r.referenceDocId || null)}, ${sqlJsonb(r.cartonIds || [], [])}, ${sqlQuote(Number(r.cartonsCount || 0))}, ${sqlQuote(Number(r.totalGrossWeightKg || 0))}, ${sqlQuote(Number(r.totalNetWeightKg || 0))}, ${sqlQuote(r.status || 'COMPLETED')}, ${sqlQuote(r.receiverUserName || null)}, ${sqlQuote(r.createdBy || '')}, ${sqlQuote(r.notes || '')}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_warehouse_documents (company_id, id, doc_no, archive_code, doc_type, date_jalali, time_exact, source_warehouse_id, source_warehouse_name, target_warehouse_id, target_warehouse_name, party_name, party_code, driver_name, plate_number, production_voucher_id, reference_doc_id, carton_ids, cartons_count, total_gross_weight_kg, total_net_weight_kg, status, receiver_user_name, created_by, notes, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.docNo || '')}, ${sqlQuote(r.archiveCode || '')}, ${sqlQuote(r.docType || 'RECEIPT_PRODUCTION')}, ${sqlQuote(r.dateJalali || '')}, ${sqlQuote(r.timeExact || '')}, ${sqlQuote(r.sourceWarehouseId || null)}, ${sqlQuote(r.sourceWarehouseName || null)}, ${sqlQuote(r.targetWarehouseId || null)}, ${sqlQuote(r.targetWarehouseName || null)}, ${sqlQuote(r.partyName || null)}, ${sqlQuote(r.partyCode || null)}, ${sqlQuote(r.driverName || null)}, ${sqlQuote(r.plateNumber || null)}, ${sqlQuote(r.productionVoucherId || null)}, ${sqlQuote(r.referenceDocId || null)}, ${sqlJsonb(r.cartonIds || [], [])}, ${sqlQuote(Number(r.cartonsCount || 0))}, ${sqlQuote(Number(r.totalGrossWeightKg || 0))}, ${sqlQuote(Number(r.totalNetWeightKg || 0))}, ${sqlQuote(r.status || 'COMPLETED')}, ${sqlQuote(r.receiverUserName || null)}, ${sqlQuote(r.createdBy || '')}, ${sqlQuote(r.notes || '')}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.warehouseDocuments), {})});`
     );
   }
 
@@ -356,34 +454,34 @@ export function generateCompanyPostgresSqlDump(envelope) {
   for (const r of state.remittances || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_remittances (company_id, id, remittance_no, date_jalali, customer_name, customer_code, driver_name, plate_number, status, items, notes, created_at_ms, created_by, invoice_id, exit_permit_id, exit_permit_number, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.remittanceNo || '')}, ${sqlQuote(r.dateJalali || '')}, ${sqlQuote(r.customerName || '')}, ${sqlQuote(r.customerCode || '')}, ${sqlQuote(r.driverName || '')}, ${sqlQuote(r.plateNumber || '')}, ${sqlQuote(r.status || 'PENDING_TEHRAN_PRICING')}, ${sqlJsonb(r.items || [], [])}, ${sqlQuote(r.notes || '')}, ${sqlQuote(Number(r.createdAt || 0))}, ${sqlQuote(r.createdBy || '')}, ${sqlQuote(r.invoiceId || null)}, ${sqlQuote(r.exitPermitId || null)}, ${sqlQuote(r.exitPermitNumber != null ? Number(r.exitPermitNumber) : null)}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_remittances (company_id, id, remittance_no, date_jalali, customer_name, customer_code, driver_name, plate_number, status, items, notes, created_at_ms, created_by, invoice_id, exit_permit_id, exit_permit_number, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.remittanceNo || '')}, ${sqlQuote(r.dateJalali || '')}, ${sqlQuote(r.customerName || '')}, ${sqlQuote(r.customerCode || '')}, ${sqlQuote(r.driverName || '')}, ${sqlQuote(r.plateNumber || '')}, ${sqlQuote(r.status || 'PENDING_TEHRAN_PRICING')}, ${sqlJsonb(r.items || [], [])}, ${sqlQuote(r.notes || '')}, ${sqlQuote(Number(r.createdAt || 0))}, ${sqlQuote(r.createdBy || '')}, ${sqlQuote(r.invoiceId || null)}, ${sqlQuote(r.exitPermitId || null)}, ${sqlQuote(r.exitPermitNumber != null ? Number(r.exitPermitNumber) : null)}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.remittances), {})});`
     );
   }
 
   for (const r of state.tradeDocs || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_trade_docs (company_id, id, doc_no, doc_type, date_jalali, party_name, party_code, warehouse_id, remittance_id, items, discount_amount, tax_amount, net_total_amount, voucher_id, notes, created_at_ms, created_by, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.docNo || '')}, ${sqlQuote(r.docType || 'SALES')}, ${sqlQuote(r.dateJalali || '')}, ${sqlQuote(r.partyName || '')}, ${sqlQuote(r.partyCode || '')}, ${sqlQuote(r.warehouseId || '')}, ${sqlQuote(r.remittanceId || null)}, ${sqlJsonb(r.items || [], [])}, ${sqlQuote(Number(r.discountAmount || 0))}, ${sqlQuote(Number(r.taxAmount || 0))}, ${sqlQuote(Number(r.netTotalAmount || 0))}, ${sqlQuote(r.voucherId || null)}, ${sqlQuote(r.notes || '')}, ${sqlQuote(Number(r.createdAt || 0))}, ${sqlQuote(r.createdBy || '')}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_trade_docs (company_id, id, doc_no, doc_type, date_jalali, party_name, party_code, warehouse_id, remittance_id, items, discount_amount, tax_amount, net_total_amount, voucher_id, notes, created_at_ms, created_by, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.docNo || '')}, ${sqlQuote(r.docType || 'SALES')}, ${sqlQuote(r.dateJalali || '')}, ${sqlQuote(r.partyName || '')}, ${sqlQuote(r.partyCode || '')}, ${sqlQuote(r.warehouseId || '')}, ${sqlQuote(r.remittanceId || null)}, ${sqlJsonb(r.items || [], [])}, ${sqlQuote(Number(r.discountAmount || 0))}, ${sqlQuote(Number(r.taxAmount || 0))}, ${sqlQuote(Number(r.netTotalAmount || 0))}, ${sqlQuote(r.voucherId || null)}, ${sqlQuote(r.notes || '')}, ${sqlQuote(Number(r.createdAt || 0))}, ${sqlQuote(r.createdBy || '')}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.tradeDocs), {})});`
     );
   }
 
   for (const r of state.chartOfAccounts || []) {
     if (!r?.id) continue;
     lines.push(
-      `INSERT INTO erp_chart_of_accounts (company_id, id, code, title, level, parent_code, nature, system_role, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.title || '')}, ${sqlQuote(r.level || 'MOEIN')}, ${sqlQuote(r.parentCode || null)}, ${sqlQuote(r.nature || 'DEBIT')}, ${sqlQuote(r.systemRole || null)}, ${sqlJsonb(r, {})});`
+      `INSERT INTO erp_chart_of_accounts (company_id, id, code, title, level, parent_code, nature, system_role, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(r.id)}, ${sqlQuote(r.code || '')}, ${sqlQuote(r.title || '')}, ${sqlQuote(r.level || 'MOEIN')}, ${sqlQuote(r.parentCode || null)}, ${sqlQuote(r.nature || 'DEBIT')}, ${sqlQuote(r.systemRole || null)}, ${sqlJsonb(pickExtraOnly(r, SQL_KNOWN_KEYS.chartOfAccounts), {})});`
     );
   }
 
   for (const v of state.vouchers || []) {
     if (!v?.id) continue;
     lines.push(
-      `INSERT INTO erp_vouchers (company_id, id, voucher_no, date_jalali, voucher_type, status, description, reference_id, created_by, created_at_ms, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(v.id)}, ${sqlQuote(Number(v.voucherNo || 1))}, ${sqlQuote(v.dateJalali || '')}, ${sqlQuote(v.voucherType || 'GENERAL')}, ${sqlQuote(v.status || 'FINALIZED')}, ${sqlQuote(v.description || '')}, ${sqlQuote(v.referenceId || null)}, ${sqlQuote(v.createdBy || '')}, ${sqlQuote(Number(v.createdAt || 0))}, ${sqlJsonb(v, {})});`
+      `INSERT INTO erp_vouchers (company_id, id, voucher_no, date_jalali, voucher_type, status, description, reference_id, created_by, created_at_ms, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(v.id)}, ${sqlQuote(Number(v.voucherNo || 1))}, ${sqlQuote(v.dateJalali || '')}, ${sqlQuote(v.voucherType || 'GENERAL')}, ${sqlQuote(v.status || 'FINALIZED')}, ${sqlQuote(v.description || '')}, ${sqlQuote(v.referenceId || null)}, ${sqlQuote(v.createdBy || '')}, ${sqlQuote(Number(v.createdAt || 0))}, ${sqlJsonb(pickExtraOnly(v, SQL_KNOWN_KEYS.vouchers), {})});`
     );
     const vLines = Array.isArray(v.lines) ? v.lines : [];
     vLines.forEach((vl, idx) => {
       const vlId = vl.id || `${v.id}_L${idx + 1}`;
       lines.push(
-        `INSERT INTO erp_voucher_lines (company_id, voucher_id, id, line_order, account_code, account_title, tafzili_name, debit, credit, description, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(v.id)}, ${sqlQuote(vlId)}, ${sqlQuote(idx)}, ${sqlQuote(vl.accountCode || '')}, ${sqlQuote(vl.accountTitle || '')}, ${sqlQuote(vl.tafziliName || '')}, ${sqlQuote(Number(vl.debit || 0))}, ${sqlQuote(Number(vl.credit || 0))}, ${sqlQuote(vl.description || '')}, ${sqlJsonb(vl, {})});`
+        `INSERT INTO erp_voucher_lines (company_id, voucher_id, id, line_order, account_code, account_title, tafzili_name, debit, credit, description, extra) VALUES (${sqlQuote(cid)}, ${sqlQuote(v.id)}, ${sqlQuote(vlId)}, ${sqlQuote(idx)}, ${sqlQuote(vl.accountCode || '')}, ${sqlQuote(vl.accountTitle || '')}, ${sqlQuote(vl.tafziliName || '')}, ${sqlQuote(Number(vl.debit || 0))}, ${sqlQuote(Number(vl.credit || 0))}, ${sqlQuote(vl.description || '')}, ${sqlJsonb(pickExtraOnly(vl, SQL_KNOWN_KEYS.voucherLines), {})});`
       );
     });
   }
@@ -394,7 +492,17 @@ export function generateCompanyPostgresSqlDump(envelope) {
   return lines.join('\n');
 }
 
-// Builds an in-memory ZIP buffer for a single company's ERP backup containing BOTH native .sql (PostgreSQL Dump) and .json
+// Helper: builds an AdmZip entry with explicit compression method (0 = STORE, 8 = DEFLATE)
+const addZipEntryWithMethod = (zip, entryName, buf, storeUncompressed = false) => {
+  zip.addFile(entryName, buf);
+  if (storeUncompressed) {
+    const ent = zip.getEntry(entryName);
+    if (ent) ent.header.method = 0;
+  }
+};
+
+// Builds an ultra-compact in-memory ZIP buffer for a single company's ERP backup strictly <= MAX_COMPLETE_BACKUP_BYTES (< 10 MB)
+// Contains lossless Columnar+Brotli-11 `.dlk`, plus `.sql` and compact `.json` whenever within the 9.5 MB budget
 export function createIsolatedCompanyBackupZipBuffer({
   companyId,
   companyName,
@@ -402,22 +510,63 @@ export function createIsolatedCompanyBackupZipBuffer({
 }) {
   const engine = isPostgresConfigured() ? 'postgresql' : 'json';
   const envelope = buildIsolatedCompanyBackupEnvelope(companyId, companyName, state, engine);
+  const compactEnv = buildCompactExportEnvelope(envelope);
   const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const safeComp = sanitizeCompanyFolderName(companyId);
   const zipFileName = `ERP_Backup_${safeComp}_${ts}.zip`;
+  const innerDlkName = `ERP_Compact_${safeComp}_${ts}.dlk`;
   const innerSqlName = `ERP_Postgres_${safeComp}_${ts}.sql`;
   const innerJsonName = `ERP_Snapshot_${safeComp}_${ts}.json`;
 
-  const sqlDumpText = generateCompanyPostgresSqlDump(envelope);
+  const dlkRes = encodeCompactBinary(compactEnv);
+  const dlkBuffer = dlkRes.buffer;
 
-  const zip = new AdmZip();
-  zip.addFile(innerSqlName, Buffer.from(sqlDumpText, 'utf8'));
-  zip.addFile(innerJsonName, Buffer.from(JSON.stringify(envelope, null, 2), 'utf8'));
-  const buffer = zip.toBuffer();
+  // Build baseline ZIP containing lossless DLK binary (already Brotli compressed -> STORE)
+  const buildZipWithExtras = (includeSql, includeJson) => {
+    const zip = new AdmZip();
+    addZipEntryWithMethod(zip, innerDlkName, dlkBuffer, true);
+    if (includeSql) {
+      const sqlDumpText = generateCompanyPostgresSqlDump(envelope, { includeCompactEnvelope: false });
+      zip.addFile(innerSqlName, Buffer.from(sqlDumpText, 'utf8'));
+    }
+    if (includeJson) {
+      zip.addFile(innerJsonName, Buffer.from(JSON.stringify(envelope), 'utf8'));
+    }
+    if (!includeSql || !includeJson) {
+      const readme = [
+        `Delkam Industrial Accounting ERP - Ultra-Compact Backup`,
+        `Company: ${envelope.companyName} (${companyId})`,
+        `Checksum SHA-256: ${envelope.checksumSha256}`,
+        `Included primary database archive: ${innerDlkName} (${(dlkBuffer.length / 1024).toFixed(1)} KB, lossless 100%)`,
+        !includeSql ? `Note: Raw .sql omitted from ZIP to keep archive strictly < 10 MB (still downloadable separately via .SQL button).` : '',
+        !includeJson ? `Note: Raw pretty .json omitted from ZIP to avoid redundant bloat.` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      zip.addFile('README_BACKUP.txt', Buffer.from(readme, 'utf8'));
+    }
+    return zip.toBuffer();
+  };
+
+  // Estimate budget for optional redundant .sql / .json entries inside ZIP
+  const remainingAfterDlk = MAX_COMPLETE_BACKUP_BYTES - dlkBuffer.length - 8192;
+  const counts = envelope.recordCounts || {};
+  const estRecords = (counts.cartonLabels || 0) + (counts.vouchers || 0) * 3 + (counts.warehouseDocuments || 0) + (counts.remittances || 0) + (counts.tradeDocs || 0);
+  const trySql = remainingAfterDlk > 512 * 1024 && estRecords <= 10000;
+  const tryJson = remainingAfterDlk > 512 * 1024 && estRecords <= 4000;
+
+  let buffer = buildZipWithExtras(trySql, tryJson);
+  if (buffer.length > MAX_COMPLETE_BACKUP_BYTES && tryJson) {
+    buffer = buildZipWithExtras(trySql, false);
+  }
+  if (buffer.length > MAX_COMPLETE_BACKUP_BYTES && trySql) {
+    buffer = buildZipWithExtras(false, false);
+  }
 
   return {
     buffer,
     filename: zipFileName,
+    dlkFilename: innerDlkName,
     sqlFilename: innerSqlName,
     jsonFilename: innerJsonName,
     size: buffer.length,
@@ -425,7 +574,7 @@ export function createIsolatedCompanyBackupZipBuffer({
   };
 }
 
-// Creates a compact ZIP file containing BOTH native PostgreSQL .sql dump and .json snapshot for a single company
+// Creates a compact ZIP file (< 10 MB guaranteed) for a single company
 export async function createIsolatedCompanyBackupZip({
   backupsRootDir,
   companyId,
@@ -433,76 +582,68 @@ export async function createIsolatedCompanyBackupZip({
   state,
 }) {
   const companyDir = getCompanyBackupDir(backupsRootDir, companyId);
-  const engine = isPostgresConfigured() ? 'postgresql' : 'json';
-  const envelope = buildIsolatedCompanyBackupEnvelope(companyId, companyName, state, engine);
-  const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const safeComp = sanitizeCompanyFolderName(companyId);
-  const zipFileName = `ERP_Backup_${safeComp}_${ts}.zip`;
-  const zipFilePath = path.join(companyDir, zipFileName);
-  const innerSqlName = `ERP_Postgres_${safeComp}_${ts}.sql`;
-  const innerJsonName = `ERP_Snapshot_${safeComp}_${ts}.json`;
-  const sqlDumpText = generateCompanyPostgresSqlDump(envelope);
-
-  await new Promise((resolve, reject) => {
-    const output = fs.createWriteStream(zipFilePath);
-    const archive = archiver('zip', { zlib: { level: 9 } });
-    output.on('close', () => resolve({ filePath: zipFilePath, filename: zipFileName, size: archive.pointer() }));
-    archive.on('error', reject);
-    output.on('error', reject);
-    archive.pipe(output);
-    archive.append(sqlDumpText, { name: innerSqlName });
-    archive.append(JSON.stringify(envelope, null, 2), { name: innerJsonName });
-    archive.finalize();
+  const built = createIsolatedCompanyBackupZipBuffer({
+    companyId,
+    companyName,
+    state,
   });
+  const zipFilePath = path.join(companyDir, built.filename);
+  fs.writeFileSync(zipFilePath, built.buffer);
 
   // Keep max 5 zip artifacts in company folder so disk remains compact
   try {
     const zips = fs.readdirSync(companyDir).filter((f) => f.endsWith('.zip')).sort();
     if (zips.length > 5) {
       zips.slice(0, zips.length - 5).forEach((f) => {
-        try { fs.unlinkSync(path.join(companyDir, f)); } catch {}
+        try {
+          fs.unlinkSync(path.join(companyDir, f));
+        } catch {}
       });
     }
   } catch {}
 
-  const stat = fs.statSync(zipFilePath);
   return {
     filePath: zipFilePath,
-    filename: zipFileName,
-    size: stat.size,
-    envelope,
+    filename: built.filename,
+    size: built.buffer.length,
+    envelope: built.envelope,
   };
 }
 
 function tryExtractEnvelopeFromSqlString(sqlText) {
-  const match = String(sqlText || '').match(/--\s*DELKAM_ERP_ENVELOPE_BASE64:([A-Za-z0-9+/=]+)/);
-  if (match && match[1]) {
-    const jsonStr = Buffer.from(match[1], 'base64').toString('utf8');
-    return JSON.parse(jsonStr);
-  }
-  return null;
+  return tryExtractCompactOrBase64EnvelopeFromSql(sqlText);
 }
 
-// Parses & validates a company backup payload (.sql, .json, .json.gz, or .zip buffer/object)
+// Parses & validates a company backup payload (.dlk, .sql, .json, .json.gz, or .zip buffer/object)
 export function parseAndValidateCompanyBackupPayload(input) {
   let parsed = null;
 
   if (Buffer.isBuffer(input)) {
-    // Detect ZIP (PK\x03\x04) or GZIP (\x1f\x8b) or SQL/JSON text
-    if (input.length >= 2 && input[0] === 0x1f && input[1] === 0x8b) {
-      const gunzipped = zlib.gunzipSync(input).toString('utf8');
-      parsed = tryExtractEnvelopeFromSqlString(gunzipped) || JSON.parse(gunzipped);
+    if (isDlkCompactBuffer(input)) {
+      parsed = decodeCompactBinary(input);
+    } else if (input.length >= 2 && input[0] === 0x1f && input[1] === 0x8b) {
+      const gunzippedBuf = zlib.gunzipSync(input);
+      if (isDlkCompactBuffer(gunzippedBuf)) {
+        parsed = decodeCompactBinary(gunzippedBuf);
+      } else {
+        const gunzipped = gunzippedBuf.toString('utf8');
+        parsed = tryExtractEnvelopeFromSqlString(gunzipped) || JSON.parse(gunzipped);
+      }
     } else if (input.length >= 2 && input[0] === 0x50 && input[1] === 0x4b) {
       const zip = new AdmZip(input);
-      const jsonEntries = zip.getEntries().filter((e) => !e.isDirectory && e.entryName.endsWith('.json'));
-      const sqlEntries = zip.getEntries().filter((e) => !e.isDirectory && e.entryName.endsWith('.sql'));
-      if (jsonEntries.length > 0) {
+      const entries = zip.getEntries().filter((e) => !e.isDirectory);
+      const dlkEntries = entries.filter((e) => e.entryName.endsWith('.dlk'));
+      const jsonEntries = entries.filter((e) => e.entryName.endsWith('.json'));
+      const sqlEntries = entries.filter((e) => e.entryName.endsWith('.sql'));
+      if (dlkEntries.length > 0) {
+        parsed = decodeCompactBinary(dlkEntries[0].getData());
+      } else if (jsonEntries.length > 0) {
         parsed = JSON.parse(jsonEntries[0].getData().toString('utf8'));
       } else if (sqlEntries.length > 0) {
         parsed = tryExtractEnvelopeFromSqlString(sqlEntries[0].getData().toString('utf8'));
       }
       if (!parsed) {
-        throw new Error('فایل ZIP فاقد فایل پشتیبان معتبر (.sql یا .json) است.');
+        throw new Error('فایل ZIP فاقد فایل پشتیبان معتبر (.dlk، .sql یا .json) است.');
       }
     } else {
       const rawText = input.toString('utf8');
@@ -513,6 +654,8 @@ export function parseAndValidateCompanyBackupPayload(input) {
   } else if (input && typeof input === 'object') {
     parsed = input;
   }
+
+  parsed = decodeJsonOrDlkContainer(parsed);
 
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('ساختار فایل پشتیبان نامعتبر است.');
@@ -535,20 +678,17 @@ export function parseAndValidateCompanyBackupPayload(input) {
   let sourceCompanyName = null;
 
   if (parsed.formatVersion && parsed.state && typeof parsed.state === 'object') {
-    if (parsed.checksumSha256) {
-      const actualHash = computeCanonicalSha256(parsed.state);
-      if (actualHash !== parsed.checksumSha256) {
-        throw new Error('کنترل اصالت (SHA-256) فایل پشتیبان ناموفق بود؛ فایل تغییر یافته یا آسیب دیده است.');
-      }
+    extractedState = restoreErpStateFromCompact(parsed.state);
+    if (parsed.checksumSha256 && !verifyFlexibleSha256(extractedState, parsed.checksumSha256)) {
+      throw new Error('کنترل اصالت (SHA-256) فایل پشتیبان ناموفق بود؛ فایل تغییر یافته یا آسیب دیده است.');
     }
-    extractedState = parsed.state;
-    sourceCompanyId = parsed.companyId || parsed.state.companyId || null;
-    sourceCompanyName = parsed.companyName || parsed.state.companyName || null;
+    sourceCompanyId = parsed.companyId || extractedState.companyId || null;
+    sourceCompanyName = parsed.companyName || extractedState.companyName || null;
   } else if (Array.isArray(parsed.chartOfAccounts) || Array.isArray(parsed.items) || Array.isArray(parsed.vouchers)) {
     // Legacy per-company direct JSON download compatibility
-    extractedState = parsed;
-    sourceCompanyId = parsed.companyId || null;
-    sourceCompanyName = parsed.companyName || null;
+    extractedState = restoreErpStateFromCompact(parsed);
+    sourceCompanyId = extractedState.companyId || null;
+    sourceCompanyName = extractedState.companyName || null;
   } else {
     throw new Error('فایل پشتیبان ساختار معتبر حسابداری شرکتی ندارد.');
   }

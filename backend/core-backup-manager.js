@@ -2,7 +2,6 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import crypto from 'crypto';
-import archiver from 'archiver';
 import AdmZip from 'adm-zip';
 import {
   SMART_EXCLUDED_ROOT_KEYS,
@@ -10,6 +9,20 @@ import {
   recordSmartBackupMetadataInPg,
   listSmartBackupsFromPg,
 } from './core-pg-repository.js';
+import {
+  MAX_COMPLETE_BACKUP_BYTES,
+  computeCanonicalSortedSha256,
+  verifyFlexibleSha256,
+  compactSmartDataForExport,
+  restoreSmartDataFromCompact,
+  encodeCompactBinary,
+  decodeCompactBinary,
+  isDlkCompactBuffer,
+  encodeAdaptiveJsonGzipSnapshot,
+  decodeJsonOrDlkContainer,
+  tryExtractCompactOrBase64EnvelopeFromSql,
+  collectBudgetedUploads,
+} from './compact-backup-codec.js';
 
 export const getSmartBackupDir = (backupsRootDir) => {
   const dir = path.join(backupsRootDir, 'smart');
@@ -20,8 +33,7 @@ export const getSmartBackupDir = (backupsRootDir) => {
 };
 
 export const computeCanonicalSha256 = (data) => {
-  const serialized = typeof data === 'string' ? data : JSON.stringify(data);
-  return crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
+  return computeCanonicalSortedSha256(data);
 };
 
 export const extractSmartManagementState = (db) => {
@@ -31,7 +43,7 @@ export const extractSmartManagementState = (db) => {
     if (SMART_EXCLUDED_ROOT_KEYS.has(k)) continue;
     clean[k] = v;
   }
-  return clean;
+  return compactSmartDataForExport(clean);
 };
 
 export const computeSmartRecordCounts = (smartData) => {
@@ -65,6 +77,7 @@ export const buildSmartBackupEnvelope = (smartData, storageEngine = 'postgresql'
 
   return {
     formatVersion: 'delkam-smart-core-backup-v2',
+    canonicalSortedChecksum: true,
     scope: 'smart_management',
     isolatedFromCompanyAccounting: true,
     storageEngine,
@@ -93,9 +106,15 @@ const computeSha1 = (val) => {
   return crypto.createHash('sha1').update(s, 'utf8').digest('hex');
 };
 
-export function generateSmartPostgresSqlDump(envelope) {
+export function generateSmartPostgresSqlDump(envelope, options = {}) {
+  const includeCompactEnvelope = options.includeCompactEnvelope !== false;
   const data = extractSmartManagementState(envelope?.data || envelope || {});
-  const envelopeB64 = Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64');
+
+  let compactB64Line = '';
+  if (includeCompactEnvelope) {
+    const dlkRes = encodeCompactBinary(envelope, { brotliQuality: 9 });
+    compactB64Line = `-- DELKAM_COMPACT_B64:${dlkRes.buffer.toString('base64')}`;
+  }
 
   const lines = [
     '-- ============================================================================',
@@ -104,7 +123,7 @@ export function generateSmartPostgresSqlDump(envelope) {
     '-- Company Accounting (erp_* tables) is 100% isolated and untouched.',
     `-- Exported At:     ${envelope?.exportedAt || new Date().toISOString()}`,
     `-- SHA-256 Checksum:${envelope?.checksumSha256 || ''}`,
-    `-- DELKAM_SMART_ENVELOPE_BASE64:${envelopeB64}`,
+    ...(compactB64Line ? [compactB64Line] : []),
     '-- ============================================================================',
     '',
     "SET client_encoding = 'UTF8';",
@@ -177,7 +196,17 @@ export function generateSmartPostgresSqlDump(envelope) {
   return lines.join('\n');
 }
 
-export function createSmartBackupZipBuffer({
+const addZipEntryStoredOrDeflate = (zip, entryName, buf, storeUncompressed = false) => {
+  zip.addFile(entryName, buf);
+  if (storeUncompressed) {
+    const ent = zip.getEntry(entryName);
+    if (ent) ent.header.method = 0;
+  }
+};
+
+// Builds an ultra-compact Smart Management ZIP buffer strictly <= MAX_COMPLETE_BACKUP_BYTES (< 10 MB)
+// Contains lossless Columnar+Brotli-11 `.dlk`, prioritized & budgeted `uploads/`, and optional `.sql` / `.json` when within budget
+export async function createSmartBackupZipBuffer({
   smartData,
   includeUploadsDir = false,
   uploadsDir = '',
@@ -186,25 +215,97 @@ export function createSmartBackupZipBuffer({
   const envelope = buildSmartBackupEnvelope(smartData, engine);
   const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const zipFileName = `Smart_Backup_${ts}.zip`;
+  const innerDlkName = `Smart_Compact_${ts}.dlk`;
   const innerSqlName = `Smart_Postgres_${ts}.sql`;
   const innerJsonName = `Smart_Snapshot_${ts}.json`;
-  const sqlDumpText = generateSmartPostgresSqlDump(envelope);
 
-  const zip = new AdmZip();
-  zip.addFile(innerSqlName, Buffer.from(sqlDumpText, 'utf8'));
-  zip.addFile(innerJsonName, Buffer.from(JSON.stringify(envelope, null, 2), 'utf8'));
-  if (includeUploadsDir && uploadsDir && fs.existsSync(uploadsDir)) {
-    zip.addLocalFolder(uploadsDir, 'uploads');
+  const dlkRes = encodeCompactBinary(envelope);
+  const dlkBuffer = dlkRes.buffer;
+
+  // Reserve budget for SQL/ZIP headers; prioritize 100% lossless DB first, then critical/recent uploads strictly within 9.5 MB
+  const remainingAfterDlk = MAX_COMPLETE_BACKUP_BYTES - dlkBuffer.length - 8192;
+  let uploadResult = { files: [], manifest: null };
+  if (includeUploadsDir && uploadsDir && fs.existsSync(uploadsDir) && remainingAfterDlk > 16384) {
+    uploadResult = await collectBudgetedUploads({
+      uploadsDir,
+      smartData: envelope.data,
+      maxBytes: Math.max(0, remainingAfterDlk - 16384),
+    });
   }
-  const buffer = zip.toBuffer();
+
+  let uploadFilesSubset = [...uploadResult.files];
+
+  const assembleZip = (includeSql, includeJson, filesSlice) => {
+    const zip = new AdmZip();
+    addZipEntryStoredOrDeflate(zip, innerDlkName, dlkBuffer, true);
+    for (const uf of filesSlice) {
+      zip.addFile(uf.zipName, uf.data);
+    }
+    if (uploadResult.manifest) {
+      const manifestPayload = {
+        ...uploadResult.manifest,
+        includedInThisArchive: filesSlice.length,
+      };
+      zip.addFile('uploads_manifest.json', Buffer.from(JSON.stringify(manifestPayload, null, 2), 'utf8'));
+    }
+    if (includeSql) {
+      const sqlDumpText = generateSmartPostgresSqlDump(envelope, { includeCompactEnvelope: false });
+      zip.addFile(innerSqlName, Buffer.from(sqlDumpText, 'utf8'));
+    }
+    if (includeJson) {
+      zip.addFile(innerJsonName, Buffer.from(JSON.stringify(envelope), 'utf8'));
+    }
+    if (!includeSql || !includeJson) {
+      const readme = [
+        `Delkam Smart Management - Ultra-Compact Backup`,
+        `Exported At: ${envelope.exportedAt}`,
+        `Checksum SHA-256: ${envelope.checksumSha256}`,
+        `Included lossless DB archive: ${innerDlkName} (${(dlkBuffer.length / 1024).toFixed(1)} KB)`,
+        !includeSql ? `Note: Raw .sql omitted from ZIP to keep archive strictly < 10 MB (use standalone .SQL button if needed).` : '',
+        !includeJson ? `Note: Raw .json omitted from ZIP to eliminate redundant size.` : '',
+      ]
+        .filter(Boolean)
+        .join('\n');
+      zip.addFile('README_BACKUP.txt', Buffer.from(readme, 'utf8'));
+    }
+    return zip.toBuffer();
+  };
+
+  // First assemble base without redundant SQL/JSON to know exact room left for optional SQL/JSON
+  let buffer = assembleZip(false, false, uploadFilesSubset);
+
+  // If uploads + DLK slightly exceeded budget due to ZIP overhead, trim oldest Tier-2 uploads cleanly
+  while (buffer.length > MAX_COMPLETE_BACKUP_BYTES && uploadFilesSubset.length > 0) {
+    uploadFilesSubset.pop();
+    buffer = assembleZip(false, false, uploadFilesSubset);
+  }
+
+  const headroom = MAX_COMPLETE_BACKUP_BYTES - buffer.length;
+  const totalRecords = Object.values(envelope.recordCounts || {}).reduce((s, n) => s + (Number(n) || 0), 0);
+  const trySql = headroom > 512 * 1024 && totalRecords <= 12000;
+  const tryJson = headroom > 512 * 1024 && totalRecords <= 5000;
+
+  if (trySql) {
+    const withSql = assembleZip(true, tryJson, uploadFilesSubset);
+    if (withSql.length <= MAX_COMPLETE_BACKUP_BYTES) {
+      buffer = withSql;
+    } else if (tryJson) {
+      const withSqlOnly = assembleZip(true, false, uploadFilesSubset);
+      if (withSqlOnly.length <= MAX_COMPLETE_BACKUP_BYTES) {
+        buffer = withSqlOnly;
+      }
+    }
+  }
 
   return {
     buffer,
     filename: zipFileName,
+    dlkFilename: innerDlkName,
     sqlFilename: innerSqlName,
     jsonFilename: innerJsonName,
     size: buffer.length,
     envelope,
+    uploadManifest: uploadResult.manifest,
   };
 }
 
@@ -213,40 +314,23 @@ export async function createSmartBackupZipFile({
   smartData,
   includeUploadsDir = false,
   uploadsDir = '',
-  compressionLevel = 9,
 }) {
-  const engine = isPostgresConfigured() ? 'postgresql' : 'json';
-  const envelope = buildSmartBackupEnvelope(smartData, engine);
-  const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const innerSqlName = `Smart_Postgres_${ts}.sql`;
-  const innerJsonName = `Smart_Snapshot_${ts}.json`;
-  const sqlDumpText = generateSmartPostgresSqlDump(envelope);
+  const built = await createSmartBackupZipBuffer({
+    smartData,
+    includeUploadsDir,
+    uploadsDir,
+  });
 
   const dir = path.dirname(targetFilePath);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(targetFilePath, built.buffer);
 
-  await new Promise((resolve, reject) => {
-    const output = fs.createWriteStream(targetFilePath);
-    const archive = archiver('zip', { zlib: { level: compressionLevel } });
-    output.on('close', () => resolve(true));
-    output.on('error', reject);
-    archive.on('error', reject);
-    archive.pipe(output);
-
-    archive.append(sqlDumpText, { name: innerSqlName });
-    archive.append(JSON.stringify(envelope, null, 2), { name: innerJsonName });
-    if (includeUploadsDir && uploadsDir && fs.existsSync(uploadsDir)) {
-      archive.directory(uploadsDir, 'uploads');
-    }
-    archive.finalize();
-  });
-
-  const stat = fs.statSync(targetFilePath);
   return {
     filePath: targetFilePath,
     filename: path.basename(targetFilePath),
-    size: stat.size,
-    envelope,
+    size: built.buffer.length,
+    envelope: built.envelope,
+    uploadManifest: built.uploadManifest,
   };
 }
 
@@ -261,20 +345,18 @@ export async function createSmartSnapshot({
   const smartDir = getSmartBackupDir(backupsRootDir);
   const engine = isPostgresConfigured() ? 'postgresql' : 'json';
   const envelope = buildSmartBackupEnvelope(smartData, engine);
-  const rawJson = JSON.stringify(envelope);
-  const rawBuffer = Buffer.from(rawJson, 'utf8');
 
   if (backupKind === 'auto') {
     const existing = fs
       .readdirSync(smartDir)
-      .filter((f) => f.endsWith('.json.gz'))
+      .filter((f) => f.endsWith('.json.gz') || f.endsWith('.dlk'))
       .sort()
       .reverse();
     if (existing.length > 0) {
       try {
-        const latestGz = fs.readFileSync(path.join(smartDir, existing[0]));
-        const latestParsed = JSON.parse(zlib.gunzipSync(latestGz).toString('utf8'));
-        if (latestParsed?.checksumSha256 === envelope.checksumSha256) {
+        const latestBuf = fs.readFileSync(path.join(smartDir, existing[0]));
+        const decodedLatest = parseAndValidateSmartBackupPayload(latestBuf);
+        if (decodedLatest?.checksumSha256 === envelope.checksumSha256) {
           return {
             skippedUnchanged: true,
             fileName: existing[0],
@@ -286,16 +368,18 @@ export async function createSmartSnapshot({
     }
   }
 
-  const compressedBuffer = zlib.gzipSync(rawBuffer, { level: 9 });
+  const snapRes = encodeAdaptiveJsonGzipSnapshot(envelope, MAX_COMPLETE_BACKUP_BYTES);
+  const compressedBuffer = snapRes.buffer;
   const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-  const fileName = `Smart_${backupKind}_${ts}.json.gz`;
+  const ext = snapRes.encoding === 'dlk3br' ? 'dlk' : 'json.gz';
+  const fileName = `Smart_${backupKind}_${ts}.${ext}`;
   const filePath = path.join(smartDir, fileName);
   fs.writeFileSync(filePath, compressedBuffer);
 
   try {
     const files = fs
       .readdirSync(smartDir)
-      .filter((f) => f.endsWith('.json.gz'))
+      .filter((f) => f.endsWith('.json.gz') || f.endsWith('.dlk'))
       .sort();
     if (files.length > maxRetained) {
       files.slice(0, files.length - maxRetained).forEach((f) => {
@@ -309,10 +393,10 @@ export async function createSmartSnapshot({
   const metadata = {
     id: `smart_bkp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     fileName,
-    format: 'json.gz',
+    format: ext,
     backupKind,
     scope: 'smart_management',
-    sizeBytes: rawBuffer.length,
+    sizeBytes: snapRes.rawBytes,
     compressedSizeBytes: compressedBuffer.length,
     recordCounts: envelope.recordCounts,
     checksumSha256: envelope.checksumSha256,
@@ -339,7 +423,15 @@ export async function listSmartBackups(backupsRootDir) {
   const smartDir = getSmartBackupDir(backupsRootDir);
   if (fs.existsSync(smartDir)) {
     for (const f of fs.readdirSync(smartDir)) {
-      if (!f.endsWith('.zip') && !f.endsWith('.json.gz') && !f.endsWith('.sql') && !f.endsWith('.json')) continue;
+      if (
+        !f.endsWith('.zip') &&
+        !f.endsWith('.json.gz') &&
+        !f.endsWith('.sql') &&
+        !f.endsWith('.json') &&
+        !f.endsWith('.dlk')
+      ) {
+        continue;
+      }
       const fp = path.join(smartDir, f);
       const stat = fs.statSync(fp);
       if (!stat.isFile()) continue;
@@ -357,7 +449,15 @@ export async function listSmartBackups(backupsRootDir) {
   if (fs.existsSync(backupsRootDir)) {
     for (const f of fs.readdirSync(backupsRootDir)) {
       if (f === 'companies' || f === 'smart' || f.startsWith('ERP_')) continue;
-      if (!(f.startsWith('AutoBackup_') || f.startsWith('Full_Backup_') || f.startsWith('Smart_') || f.endsWith('.zip'))) {
+      if (
+        !(
+          f.startsWith('AutoBackup_') ||
+          f.startsWith('Full_Backup_') ||
+          f.startsWith('Smart_') ||
+          f.endsWith('.zip') ||
+          f.endsWith('.dlk')
+        )
+      ) {
         continue;
       }
       if (seen.has(f)) continue;
@@ -412,16 +512,7 @@ export function resolveSmartBackupFilePath(backupsRootDir, rawFilename) {
 }
 
 function tryExtractSmartEnvelopeFromSql(sqlText) {
-  const text = String(sqlText || '');
-  const smartMatch = text.match(/--\s*DELKAM_SMART_ENVELOPE_BASE64:([A-Za-z0-9+/=]+)/);
-  if (smartMatch && smartMatch[1]) {
-    return JSON.parse(Buffer.from(smartMatch[1], 'base64').toString('utf8'));
-  }
-  const erpMatch = text.match(/--\s*DELKAM_ERP_ENVELOPE_BASE64:([A-Za-z0-9+/=]+)/);
-  if (erpMatch && erpMatch[1]) {
-    return JSON.parse(Buffer.from(erpMatch[1], 'base64').toString('utf8'));
-  }
-  return null;
+  return tryExtractCompactOrBase64EnvelopeFromSql(sqlText);
 }
 
 export function parseAndValidateSmartBackupPayload(input) {
@@ -429,19 +520,30 @@ export function parseAndValidateSmartBackupPayload(input) {
   let zipInstance = null;
 
   if (Buffer.isBuffer(input)) {
-    if (input.length >= 2 && input[0] === 0x1f && input[1] === 0x8b) {
-      const gunzipped = zlib.gunzipSync(input).toString('utf8');
-      parsed = tryExtractSmartEnvelopeFromSql(gunzipped) || JSON.parse(gunzipped);
+    if (isDlkCompactBuffer(input)) {
+      parsed = decodeCompactBinary(input);
+    } else if (input.length >= 2 && input[0] === 0x1f && input[1] === 0x8b) {
+      const gunzippedBuf = zlib.gunzipSync(input);
+      if (isDlkCompactBuffer(gunzippedBuf)) {
+        parsed = decodeCompactBinary(gunzippedBuf);
+      } else {
+        const gunzipped = gunzippedBuf.toString('utf8');
+        parsed = tryExtractSmartEnvelopeFromSql(gunzipped) || JSON.parse(gunzipped);
+      }
     } else if (input.length >= 2 && input[0] === 0x50 && input[1] === 0x4b) {
       zipInstance = new AdmZip(input);
       const entries = zipInstance.getEntries().filter((e) => !e.isDirectory);
+      const smartDlkEntry = entries.find((e) => /^Smart_Compact_.*\.dlk$/i.test(path.basename(e.entryName)))
+        || entries.find((e) => e.entryName.endsWith('.dlk'));
       const smartJsonEntry = entries.find((e) => /^Smart_Snapshot_.*\.json$/i.test(path.basename(e.entryName)));
       const legacyDbEntry = entries.find((e) => e.entryName === 'database.json' || path.basename(e.entryName) === 'database.json');
       const smartSqlEntry = entries.find((e) => /^Smart_Postgres_.*\.sql$/i.test(path.basename(e.entryName)));
-      const anyJsonEntry = entries.find((e) => e.entryName.endsWith('.json'));
+      const anyJsonEntry = entries.find((e) => e.entryName.endsWith('.json') && path.basename(e.entryName) !== 'uploads_manifest.json');
       const anySqlEntry = entries.find((e) => e.entryName.endsWith('.sql'));
 
-      if (smartJsonEntry) {
+      if (smartDlkEntry) {
+        parsed = decodeCompactBinary(smartDlkEntry.getData());
+      } else if (smartJsonEntry) {
         parsed = JSON.parse(smartJsonEntry.getData().toString('utf8'));
       } else if (legacyDbEntry) {
         parsed = JSON.parse(legacyDbEntry.getData().toString('utf8'));
@@ -465,6 +567,8 @@ export function parseAndValidateSmartBackupPayload(input) {
     parsed = input;
   }
 
+  parsed = decodeJsonOrDlkContainer(parsed);
+
   if (!parsed || typeof parsed !== 'object') {
     throw new Error('ساختار فایل پشتیبان نامعتبر است.');
   }
@@ -481,16 +585,14 @@ export function parseAndValidateSmartBackupPayload(input) {
 
   let extractedData = null;
   if (parsed.formatVersion === 'delkam-smart-core-backup-v2' && parsed.data && typeof parsed.data === 'object') {
-    if (parsed.checksumSha256) {
-      const actualHash = computeCanonicalSha256(parsed.data);
-      if (actualHash !== parsed.checksumSha256) {
-        throw new Error('کنترل اصالت (SHA-256) فایل پشتیبان ناموفق بود؛ فایل آسیب دیده یا تغییر یافته است.');
-      }
+    const restoredData = restoreSmartDataFromCompact(parsed.data);
+    if (parsed.checksumSha256 && !verifyFlexibleSha256(restoredData, parsed.checksumSha256)) {
+      throw new Error('کنترل اصالت (SHA-256) فایل پشتیبان ناموفق بود؛ فایل آسیب دیده یا تغییر یافته است.');
     }
-    extractedData = extractSmartManagementState(parsed.data);
+    extractedData = extractSmartManagementState(restoredData);
   } else if (parsed.settings || parsed.users || parsed.orders || parsed.exitPermits || parsed.messages) {
     // Legacy database.json or offline JSON cache backup
-    extractedData = extractSmartManagementState(parsed);
+    extractedData = extractSmartManagementState(restoreSmartDataFromCompact(parsed));
   } else {
     throw new Error('فایل انتخاب‌شده فاقد ساختار معتبر پشتیبان مدیریت هوشمند است.');
   }

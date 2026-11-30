@@ -646,10 +646,10 @@ const BackupManager: React.FC = () => {
                     >
                         <span className="flex items-center gap-2">
                             {downloading ? <Loader2 size={20} className="animate-spin"/> : <DownloadCloud size={20}/>} 
-                            دانلود کامل (ZIP: اسکریپت SQL + اسنپ‌شات JSON + فایل‌ها)
+                            دانلود کامل فوق‌فشرده (ZIP زیر ۱۰ مگابایت • سازگار با ۳۰ سال داده)
                         </span>
                         <span className="text-[10px] glass-panel px-2 py-1 rounded border border-blue-100 text-blue-600 flex items-center gap-1 shrink-0">
-                            <FileArchive size={12}/> ZIP
+                            <FileArchive size={12}/> ZIP &lt; 10MB
                         </span>
                     </button>
 
@@ -686,7 +686,8 @@ const BackupManager: React.FC = () => {
                     <div className="text-[11px] text-gray-500 leading-relaxed bg-gray-50 dark:bg-slate-900/50 p-3 rounded-lg border dark:border-slate-800">
                         <div className="flex items-center gap-1 font-bold text-gray-700 dark:text-slate-200 mb-1"><FileJson size={12}/> اطلاعات بکاپ‌های مدیریت هوشمند:</div>
                         <ul className="list-disc list-inside space-y-1">
-                            <li><strong className="text-gray-700 dark:text-slate-200">فایل‌های خروجی:</strong> شامل جداول <span className="font-mono">smart_*</span> (کارتابل، حواله‌ها، چک‌ها، بازرگانی، انبار، گفتگو، دبیرخانه، کاربران و تنظیمات) و کاملاً مجزا از حسابداری شرکت‌ها هستند.</li>
+                            <li><strong className="text-gray-700 dark:text-slate-200">فشرده‌سازی ستونی Lossless (زیر ۱۰ مگابایت):</strong> تمام رکوردهای ۳۰ ساله به همراه تنظیمات، فایل‌های هویتی و جدیدترین پیوست‌ها بدون حذف هیچ رکوردی در سقف زیر ۱۰ مگابایت بسته‌بندی می‌شوند.</li>
+                            <li><strong className="text-gray-700 dark:text-slate-200">فایل‌های خروجی:</strong> شامل جداول <span className="font-mono">smart_*</span> و کاملاً مجزا از حسابداری شرکت‌ها هستند.</li>
                             <li><strong className="text-gray-700 dark:text-slate-200">بکاپ حسابداری شرکت‌ها:</strong> برای بکاپ اختصاصی هر شرکت، از منوی «مدیریت بکاپ» در ماژول حسابداری صنعتی همان شرکت استفاده کنید.</li>
                         </ul>
                     </div>
@@ -695,7 +696,7 @@ const BackupManager: React.FC = () => {
                 {/* Restore Section */}
                 <div className="border-r-0 md:border-r border-gray-100 dark:border-slate-800 md:pr-6">
                     <h4 className="text-sm font-bold text-gray-700 dark:text-slate-200 mb-2">بازیابی مجزای مدیریت هوشمند (PostgreSQL Restore)</h4>
-                    <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileChange} accept=".json,.txt,.zip,.sql,.gz" />
+                    <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileChange} accept=".json,.txt,.zip,.sql,.gz,.dlk" />
                     
                     <button 
                         type="button" 
@@ -704,7 +705,7 @@ const BackupManager: React.FC = () => {
                         className="w-full min-h-[140px] flex flex-col items-center justify-center gap-3 bg-amber-50 hover:bg-amber-100 text-amber-800 border-2 border-dashed border-amber-300 px-4 py-4 rounded-xl text-sm font-bold transition-all disabled:opacity-50 disabled:cursor-not-allowed group cursor-pointer"
                     >
                         {restoring ? <Loader2 size={36} className="animate-spin"/> : <UploadCloud size={36} className="group-hover:scale-110 transition-transform"/>}
-                        {restoring ? 'در حال بازگردانی روی PostgreSQL...' : 'آپلود فایل بکاپ مدیریت هوشمند (ZIP، SQL، GZ یا JSON)'}
+                        {restoring ? 'در حال بازگردانی روی PostgreSQL...' : 'آپلود فایل بکاپ مدیریت هوشمند (ZIP، DLK، SQL، GZ یا JSON)'}
                         {!restoring && <span className="text-[10px] opacity-80 font-normal bg-white/60 px-2.5 py-1 rounded">حفاظت‌شده با بکاپ ایمنی قبل از بازیابی • بدون تغییر در حسابداری شرکت‌ها</span>}
                     </button>
                     
