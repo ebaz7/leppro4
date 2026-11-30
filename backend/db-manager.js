@@ -566,7 +566,11 @@ const createDefaultDb = () => ({
     customCalendarEvents: [],
     purchaseRequests: [],
     partMasterData: [],
-    userActivityLogs: []
+    userActivityLogs: [],
+    customerFeedbacks: [],
+    surveyInvites: [],
+    loyaltyLedger: [],
+    marketingCampaigns: []
 });
 
 const normalizeSmartDbCache = (targetDb) => {
@@ -757,7 +761,7 @@ const normalizeSmartDbCache = (targetDb) => {
         db.settings.activeFiscalYearId = 'fy_1404';
     }
 
-    const arrays = ['users', 'botSubscribers', 'tickets', 'notifications', 'notificationQueue', 'customerOrders', 'orders', 'exitPermits', 'warehouseTransactions', 'subscriptions', 'messages', 'groups', 'tasks', 'tradeRecords', 'notes', 'customerBalances', 'customerChatCodes', 'chequeReceipts', 'customCalendarEvents', 'userActivityLogs'];
+    const arrays = ['users', 'botSubscribers', 'tickets', 'notifications', 'notificationQueue', 'customerOrders', 'orders', 'exitPermits', 'warehouseTransactions', 'subscriptions', 'messages', 'groups', 'tasks', 'tradeRecords', 'notes', 'customerBalances', 'customerChatCodes', 'chequeReceipts', 'customCalendarEvents', 'userActivityLogs', 'customerFeedbacks', 'surveyInvites', 'loyaltyLedger', 'marketingCampaigns'];
     arrays.forEach(arr => {
         if (!Array.isArray(db[arr])) db[arr] = [];
     });

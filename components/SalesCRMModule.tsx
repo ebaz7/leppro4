@@ -7,11 +7,12 @@ import * as XLSX from 'xlsx';
 import { saveBlobAndOpenFile, saveWorkbookAndOpen } from '../services/fileService';
 import { searchSayanPersons, SayanPersonResult } from '../services/sayanExitService';
 import { GoogleContactsImportModal } from './GoogleContactsImportModal';
+import { MarketingAnalyticsPanel } from './crm/MarketingAnalyticsPanel';
 
 export default function SalesCRMModule() {
     const [contacts, setContacts] = useState<SalesContact[]>([]);
     const [botSubscribers, setBotSubscribers] = useState<any[]>([]);
-    const [activeTab, setActiveTab] = useState<'contacts' | 'broadcast' | 'birthday' | 'bot_leads'>('contacts');
+    const [activeTab, setActiveTab] = useState<'contacts' | 'broadcast' | 'birthday' | 'bot_leads' | 'marketing_analytics' | 'loyalty_360'>('contacts');
     const [template, setTemplate] = useState<BirthdayGreetingTemplate>({ text: 'تولدت مبارک عزیز!', isActive: true });
 
     // Lead Merge & Leads UI States
@@ -617,7 +618,30 @@ export default function SalesCRMModule() {
                         {stats.botLeads}
                     </span>
                 </button>
+                <button 
+                    onClick={() => setActiveTab('marketing_analytics')}
+                    className={`flex-1 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all whitespace-nowrap ${
+                        activeTab === 'marketing_analytics' 
+                            ? 'bg-white dark:bg-gray-900 text-indigo-700 dark:text-indigo-300 shadow-md' 
+                            : 'text-gray-500 hover:text-gray-800 dark:hover:text-gray-200'
+                    }`}
+                >
+                    📊 آمار دیجیتال مارکتینگ و نظرسنجی
+                </button>
+                <button 
+                    onClick={() => setActiveTab('loyalty_360')}
+                    className={`flex-1 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all whitespace-nowrap ${
+                        activeTab === 'loyalty_360' 
+                            ? 'bg-white dark:bg-gray-900 text-amber-700 dark:text-amber-300 shadow-md' 
+                            : 'text-gray-500 hover:text-gray-800 dark:hover:text-gray-200'
+                    }`}
+                >
+                    🏆 باشگاه مشتریان و پروفایل ۳۶۰
+                </button>
             </div>
+
+            {activeTab === 'marketing_analytics' && <MarketingAnalyticsPanel mode="analytics" />}
+            {activeTab === 'loyalty_360' && <MarketingAnalyticsPanel mode="loyalty_360" />}
 
             {/* TAB CONTENT: BROADCAST */}
             {activeTab === 'broadcast' && (
@@ -1260,7 +1284,7 @@ export default function SalesCRMModule() {
             )}
 
             {/* Subtab Back Trigger for Mobile Back Gesture/Button */}
-            {activeTab === 'bot_leads' && (
+            {(activeTab === 'bot_leads' || activeTab === 'marketing_analytics' || activeTab === 'loyalty_360') && (
                 <button 
                     data-subtab-back="true" 
                     onClick={() => setActiveTab('contacts')} 

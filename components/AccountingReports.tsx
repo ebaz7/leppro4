@@ -422,15 +422,27 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
     const [compareMode, setCompareMode] = useState(false);
     const [compareGroupBy, setCompareGroupBy] = useState<'group' | 'item'>('group');
     const [expandedInvoiceId, setExpandedInvoiceId] = useState<string | null>(null);
-    // Period B for sales comparison
+    // Period B for sales comparison (with safe Jalali month-length clamping for leap years)
     const [salesDateFromB, setSalesDateFromB] = useState<string>(() => {
         const p = initialDateRange.from.split('/');
-        if (p.length === 3) return `${parseInt(p[0], 10) - 1}/${p[1]}/${p[2]}`;
+        if (p.length === 3) {
+            const targetY = parseInt(p[0], 10) - 1;
+            const targetM = parseInt(p[1], 10);
+            const rawD = parseInt(p[2], 10);
+            const maxD = jalaali.jalaaliMonthLength(targetY, targetM);
+            return `${targetY}/${String(targetM).padStart(2, '0')}/${String(Math.min(rawD, maxD)).padStart(2, '0')}`;
+        }
         return '';
     });
     const [salesDateToB, setSalesDateToB] = useState<string>(() => {
         const p = initialDateRange.to.split('/');
-        if (p.length === 3) return `${parseInt(p[0], 10) - 1}/${p[1]}/${p[2]}`;
+        if (p.length === 3) {
+            const targetY = parseInt(p[0], 10) - 1;
+            const targetM = parseInt(p[1], 10);
+            const rawD = parseInt(p[2], 10);
+            const maxD = jalaali.jalaaliMonthLength(targetY, targetM);
+            return `${targetY}/${String(targetM).padStart(2, '0')}/${String(Math.min(rawD, maxD)).padStart(2, '0')}`;
+        }
         return '';
     });
     const [compareSalesDataA, setCompareSalesDataA] = useState<any[]>(() => {
@@ -2354,13 +2366,16 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
         setIsSalesLoading(true);
         setIsLoading(true);
         try {
-            // Helper for shifting Shamsi year
+            // Helper for shifting Shamsi year safely (clamping day 30 of Esfand in non-leap years)
             const shiftShamsiYear = (shamsiStr: string, delta: number) => {
                 if (!shamsiStr) return '';
                 const p = shamsiStr.split('/');
                 if (p.length !== 3) return shamsiStr;
-                const y = parseInt(p[0], 10);
-                return `${y + delta}/${p[1]}/${p[2]}`;
+                const targetY = parseInt(p[0], 10) + delta;
+                const targetM = parseInt(p[1], 10);
+                const rawD = parseInt(p[2], 10);
+                const maxD = jalaali.jalaaliMonthLength(targetY, targetM);
+                return `${targetY}/${String(targetM).padStart(2, '0')}/${String(Math.min(rawD, maxD)).padStart(2, '0')}`;
             };
 
             let validFrom = (dateFrom || '').trim();
@@ -3278,9 +3293,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                 const mTo = parseInt(partsTo[1], 10);
                 const dTo = parseInt(partsTo[2], 10);
 
+                const formatClampedShamsi = (ty: number, tm: number, td: number) => {
+                    const maxD = jalaali.jalaaliMonthLength(ty, tm);
+                    return `${ty}/${String(tm).padStart(2, '0')}/${String(Math.min(td, maxD)).padStart(2, '0')}`;
+                };
+
                 if (preset === 'prev_year') {
-                    const bFrom = `${yFrom - 1}/${String(mFrom).padStart(2, '0')}/${String(dFrom).padStart(2, '0')}`;
-                    const bTo = `${yTo - 1}/${String(mTo).padStart(2, '0')}/${String(dTo).padStart(2, '0')}`;
+                    const bFrom = formatClampedShamsi(yFrom - 1, mFrom, dFrom);
+                    const bTo = formatClampedShamsi(yTo - 1, mTo, dTo);
                     setSalesDateFromB(bFrom);
                     setSalesDateToB(bTo);
                     toast.success(`بازه دوم به همسان سال قبل (${bFrom} تا ${bTo}) تغییر یافت.`);
@@ -3293,8 +3313,8 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                     let prevYTo = yTo;
                     if (prevMTo < 1) { prevMTo = 12; prevYTo--; }
 
-                    const bFrom = `${prevYFrom}/${String(prevMFrom).padStart(2, '0')}/${String(dFrom).padStart(2, '0')}`;
-                    const bTo = `${prevYTo}/${String(prevMTo).padStart(2, '0')}/${String(dTo).padStart(2, '0')}`;
+                    const bFrom = formatClampedShamsi(prevYFrom, prevMFrom, dFrom);
+                    const bTo = formatClampedShamsi(prevYTo, prevMTo, dTo);
                     setSalesDateFromB(bFrom);
                     setSalesDateToB(bTo);
                     toast.success(`بازه دوم به ماه قبل (${bFrom} تا ${bTo}) تغییر یافت.`);
@@ -3307,8 +3327,8 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                     let prevYTo = yTo;
                     if (prevMTo < 1) { prevMTo += 12; prevYTo--; }
 
-                    const bFrom = `${prevYFrom}/${String(prevMFrom).padStart(2, '0')}/${String(dFrom).padStart(2, '0')}`;
-                    const bTo = `${prevYTo}/${String(prevMTo).padStart(2, '0')}/${String(dTo).padStart(2, '0')}`;
+                    const bFrom = formatClampedShamsi(prevYFrom, prevMFrom, dFrom);
+                    const bTo = formatClampedShamsi(prevYTo, prevMTo, dTo);
                     setSalesDateFromB(bFrom);
                     setSalesDateToB(bTo);
                     toast.success(`بازه دوم به فصل قبل (${bFrom} تا ${bTo}) تغییر یافت.`);
@@ -3334,11 +3354,12 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             sumRetWB += r.retWeightB || 0;
         });
 
-        const totalWeightDiff = sumNetWB ? ((sumNetWA - sumNetWB) / sumNetWB) * 100 : 0;
-        const totalAmountDiff = sumNetAmtB ? ((sumNetAmtA - sumNetAmtB) / sumNetAmtB) * 100 : 0;
+        const calcPct = (valA: number, valB: number) => valB !== 0 ? ((valA - valB) / Math.abs(valB)) * 100 : (valA > 0 ? 100 : (valA < 0 ? -100 : 0));
+        const totalWeightDiff = calcPct(sumNetWA, sumNetWB);
+        const totalAmountDiff = calcPct(sumNetAmtA, sumNetAmtB);
         const avgFeeA = sumNetWA ? (sumNetAmtA / sumNetWA) : 0;
         const avgFeeB = sumNetWB ? (sumNetAmtB / sumNetWB) : 0;
-        const totalFeeDiff = avgFeeB ? ((avgFeeA - avgFeeB) / avgFeeB) * 100 : 0;
+        const totalFeeDiff = calcPct(avgFeeA, avgFeeB);
 
         const docHtml = `
             <html dir="rtl" lang="fa">
@@ -3412,11 +3433,11 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                     </thead>
                     <tbody>
                         ${data.map((row, idx) => {
-                            const wDiff = row.netWeightB ? ((row.netWeightA - row.netWeightB) / row.netWeightB) * 100 : 0;
-                            const aDiff = row.netAmountB ? ((row.netAmountA - row.netAmountB) / row.netAmountB) * 100 : 0;
+                            const wDiff = calcPct(row.netWeightA || 0, row.netWeightB || 0);
+                            const aDiff = calcPct(row.netAmountA || 0, row.netAmountB || 0);
                             const feeA = row.finalPriceA || (row.netWeightA ? row.netAmountA / row.netWeightA : 0);
                             const feeB = row.finalPriceB || (row.netWeightB ? row.netAmountB / row.netWeightB : 0);
-                            const feeDiff = feeB ? ((feeA - feeB) / feeB) * 100 : 0;
+                            const feeDiff = calcPct(feeA, feeB);
 
                             return `
                                 <tr>
@@ -5695,7 +5716,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             const pdfFilename = `Sayan_Sales_${dateFromStr.replace(/\//g, '-')}_to_${dateToStr.replace(/\//g, '-')}_${Date.now()}.pdf`;
             
             let htmlContent = '';
-            if (compareMode && compareSalesDataB && compareSalesDataB.length > 0) {
+            if (compareMode) {
                 htmlContent = handlePrintComparativeSales(true) as unknown as string;
             } else if (salesViewMode === 'today') {
                 htmlContent = handlePrintTodaySales(true) as unknown as string;
@@ -6102,7 +6123,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             }
             const pdfFilename = `Sayan_Sales_${dateFromStr.replace(/\//g, '-')}_to_${dateToStr.replace(/\//g, '-')}_${Date.now()}.pdf`;
             let htmlContent = '';
-            if (compareMode && compareSalesDataB && compareSalesDataB.length > 0) {
+            if (compareMode) {
                 htmlContent = handlePrintComparativeSales(true) as unknown as string;
             } else if (salesViewMode === 'today') {
                 htmlContent = handlePrintTodaySales(true) as unknown as string;
@@ -8373,11 +8394,11 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                                 </tr>
                                             ) : (
                                                 chartData.map((row, idx) => {
-                                                    const weightDiff = row.netWeightB ? ((row.netWeightA - row.netWeightB) / row.netWeightB) * 100 : 0;
-                                                    const amountDiff = row.netAmountB ? ((row.netAmountA - row.netAmountB) / row.netAmountB) * 100 : 0;
+                                                    const weightDiff = row.netWeightB ? ((row.netWeightA - row.netWeightB) / Math.abs(row.netWeightB)) * 100 : (row.netWeightA > 0 ? 100 : (row.netWeightA < 0 ? -100 : 0));
+                                                    const amountDiff = row.netAmountB ? ((row.netAmountA - row.netAmountB) / Math.abs(row.netAmountB)) * 100 : (row.netAmountA > 0 ? 100 : (row.netAmountA < 0 ? -100 : 0));
                                                     const feeA = row.finalPriceA || (row.netWeightA ? row.netAmountA / row.netWeightA : 0);
                                                     const feeB = row.finalPriceB || (row.netWeightB ? row.netAmountB / row.netWeightB : 0);
-                                                    const feeDiff = feeB ? ((feeA - feeB) / feeB) * 100 : 0;
+                                                    const feeDiff = feeB ? ((feeA - feeB) / Math.abs(feeB)) * 100 : (feeA > 0 ? 100 : (feeA < 0 ? -100 : 0));
 
                                                     return (
                                                         <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
@@ -8463,11 +8484,11 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                                         sumNetAmtA += r.netAmountA || 0;
                                                         sumNetAmtB += r.netAmountB || 0;
                                                     });
-                                                    const totWeightDiff = sumNetWB ? ((sumNetWA - sumNetWB) / sumNetWB) * 100 : 0;
-                                                    const totAmountDiff = sumNetAmtB ? ((sumNetAmtA - sumNetAmtB) / sumNetAmtB) * 100 : 0;
+                                                    const totWeightDiff = sumNetWB ? ((sumNetWA - sumNetWB) / Math.abs(sumNetWB)) * 100 : (sumNetWA > 0 ? 100 : (sumNetWA < 0 ? -100 : 0));
+                                                    const totAmountDiff = sumNetAmtB ? ((sumNetAmtA - sumNetAmtB) / Math.abs(sumNetAmtB)) * 100 : (sumNetAmtA > 0 ? 100 : (sumNetAmtA < 0 ? -100 : 0));
                                                     const avgFeeA = sumNetWA ? (sumNetAmtA / sumNetWA) : 0;
                                                     const avgFeeB = sumNetWB ? (sumNetAmtB / sumNetWB) : 0;
-                                                    const totFeeDiff = avgFeeB ? ((avgFeeA - avgFeeB) / avgFeeB) * 100 : 0;
+                                                    const totFeeDiff = avgFeeB ? ((avgFeeA - avgFeeB) / Math.abs(avgFeeB)) * 100 : (avgFeeA > 0 ? 100 : (avgFeeA < 0 ? -100 : 0));
 
                                                     return (
                                                         <>
@@ -8522,7 +8543,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                                             chartData.forEach(row => {
                                                                 sumA += row.netAmountA || 0;
                                                                 sumB += row.netAmountB || 0;
-                                                                const diff = row.netAmountB ? ((row.netAmountA - row.netAmountB) / row.netAmountB) * 100 : 0;
+                                                                const diff = row.netAmountB ? ((row.netAmountA - row.netAmountB) / Math.abs(row.netAmountB)) * 100 : (row.netAmountA > 0 ? 100 : (row.netAmountA < 0 ? -100 : 0));
                                                                 html += `<tr>
                                                                     <td><strong>${row.name}</strong></td>
                                                                     <td>${(row.netWeightA || 0).toFixed(2)}<br><span class="ret">مرجوعی: ${(row.retWeightA || 0).toFixed(2)}</span></td>
@@ -8534,7 +8555,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                                                     <td class="diff" style="color: ${diff>=0?'#16a34a':'#dc2626'}">${diff>0?'+':''}${diff.toFixed(1)}%</td>
                                                                 </tr>`;
                                                             });
-                                                            const totDiff = sumB ? ((sumA - sumB) / sumB) * 100 : 0;
+                                                            const totDiff = sumB ? ((sumA - sumB) / Math.abs(sumB)) * 100 : (sumA > 0 ? 100 : (sumA < 0 ? -100 : 0));
                                                             html += `<tr>
                                                                 <th>جمع کل</th>
      <th>-</th>
@@ -8579,8 +8600,8 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                                 </div>
                                             </div>
                                             {chartData.map((row, idx) => {
-                                                const weightDiff = row.netWeightB ? ((row.netWeightA - row.netWeightB) / row.netWeightB) * 100 : 0;
-                                                const amountDiff = row.netAmountB ? ((row.netAmountA - row.netAmountB) / row.netAmountB) * 100 : 0;
+                                                const weightDiff = row.netWeightB ? ((row.netWeightA - row.netWeightB) / Math.abs(row.netWeightB)) * 100 : (row.netWeightA > 0 ? 100 : (row.netWeightA < 0 ? -100 : 0));
+                                                const amountDiff = row.netAmountB ? ((row.netAmountA - row.netAmountB) / Math.abs(row.netAmountB)) * 100 : (row.netAmountA > 0 ? 100 : (row.netAmountA < 0 ? -100 : 0));
                                                 const avgFeeA = row.netWeightA ? (row.netAmountA / row.netWeightA) : 0;
                                                 const avgFeeB = row.netWeightB ? (row.netAmountB / row.netWeightB) : 0;
                                                 return (

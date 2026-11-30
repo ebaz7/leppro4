@@ -1367,54 +1367,68 @@ export const generateReportPDF = async (
         let totalNetWgtB = 0;
         let totalNetAmtB = 0;
 
+        // Detect exact Period A & B column indices from header labels so 10, 11, and 12-column compare tables read exact values
+        const idxWgtA = columns.findIndex(c => String(c).includes('وزن A'));
+        const idxAmtA = columns.findIndex(c => String(c).includes('مبلغ A'));
+        const idxWgtB = columns.findIndex(c => String(c).includes('وزن B'));
+        const idxAmtB = columns.findIndex(c => String(c).includes('مبلغ B'));
+
+        const readCompareMetricsFromRow = (r) => {
+          if (idxWgtA >= 0 && idxAmtA >= 0 && idxWgtB >= 0 && idxAmtB >= 0) {
+            return {
+              wgtA: parseFormattedNumber(r[idxWgtA]),
+              amtA: parseFormattedNumber(r[idxAmtA]),
+              wgtB: parseFormattedNumber(r[idxWgtB]),
+              amtB: parseFormattedNumber(r[idxAmtB])
+            };
+          }
+          if (columns.length === 10) {
+            return {
+              wgtA: parseFormattedNumber(r[3]),
+              amtA: parseFormattedNumber(r[4]),
+              wgtB: parseFormattedNumber(r[5]),
+              amtB: parseFormattedNumber(r[6])
+            };
+          }
+          if (columns.length >= 11) {
+            return {
+              wgtA: parseFormattedNumber(r[2]),
+              amtA: parseFormattedNumber(r[3]),
+              wgtB: parseFormattedNumber(r[5]),
+              amtB: parseFormattedNumber(r[6])
+            };
+          }
+          const wgtA = parseFormattedNumber(r[1]);
+          const feeA = parseFormattedNumber(r[2]);
+          const wgtB = parseFormattedNumber(r[4]);
+          const feeB = parseFormattedNumber(r[5]);
+          return {
+            wgtA,
+            amtA: wgtA * feeA,
+            wgtB,
+            amtB: wgtB * feeB
+          };
+        };
+
         // Check if total row already exists
         const totalRow = rows.find(r => r[0] === 'جمع کل' || String(r[1]).includes('جمع کل'));
 
         if (totalRow && totalRow.length >= 6) {
-          if (columns.length === 10) {
-            totalNetWgtA = parseFormattedNumber(totalRow[3]);
-            totalNetAmtA = parseFormattedNumber(totalRow[4]);
-            totalNetWgtB = parseFormattedNumber(totalRow[5]);
-            totalNetAmtB = parseFormattedNumber(totalRow[6]);
-          } else {
-            totalNetWgtA = parseFormattedNumber(totalRow[2]);
-            totalNetAmtA = parseFormattedNumber(totalRow[3]);
-            totalNetWgtB = parseFormattedNumber(totalRow[4]);
-            totalNetAmtB = parseFormattedNumber(totalRow[5]);
-          }
+          const parsedTotal = readCompareMetricsFromRow(totalRow);
+          totalNetWgtA = parsedTotal.wgtA;
+          totalNetAmtA = parsedTotal.amtA;
+          totalNetWgtB = parsedTotal.wgtB;
+          totalNetAmtB = parsedTotal.amtB;
         }
 
-        if (totalNetAmtA === 0 && totalNetAmtB === 0) {
+        if (totalNetAmtA === 0 && totalNetAmtB === 0 && totalNetWgtA === 0 && totalNetWgtB === 0) {
           rows.forEach((r) => {
             if (r[0] !== 'جمع کل' && !String(r[1]).includes('جمع کل')) {
-              if (columns.length === 10) {
-                const wgtA = parseFormattedNumber(r[3]);
-                const amtA = parseFormattedNumber(r[4]);
-                const wgtB = parseFormattedNumber(r[5]);
-                const amtB = parseFormattedNumber(r[6]);
-                totalNetWgtA += wgtA;
-                totalNetAmtA += amtA;
-                totalNetWgtB += wgtB;
-                totalNetAmtB += amtB;
-              } else if (columns.length >= 8 && (columns.includes('تغییر وزن %') || columns[2].includes('وزن A'))) {
-                const wgtA = parseFormattedNumber(r[2]);
-                const amtA = parseFormattedNumber(r[3]);
-                const wgtB = parseFormattedNumber(r[4]);
-                const amtB = parseFormattedNumber(r[5]);
-                totalNetWgtA += wgtA;
-                totalNetAmtA += amtA;
-                totalNetWgtB += wgtB;
-                totalNetAmtB += amtB;
-              } else {
-                const wgtA = parseFormattedNumber(r[1]);
-                const feeA = parseFormattedNumber(r[2]);
-                const wgtB = parseFormattedNumber(r[4]);
-                const feeB = parseFormattedNumber(r[5]);
-                totalNetWgtA += wgtA;
-                totalNetAmtA += (wgtA * feeA);
-                totalNetWgtB += wgtB;
-                totalNetAmtB += (wgtB * feeB);
-              }
+              const parsedRow = readCompareMetricsFromRow(r);
+              totalNetWgtA += parsedRow.wgtA;
+              totalNetAmtA += parsedRow.amtA;
+              totalNetWgtB += parsedRow.wgtB;
+              totalNetAmtB += parsedRow.amtB;
             }
           });
         }
@@ -1422,24 +1436,31 @@ export const generateReportPDF = async (
         const avgFeeA = totalNetWgtA > 0 ? (totalNetAmtA / totalNetWgtA) : 0;
         const avgFeeB = totalNetWgtB > 0 ? (totalNetAmtB / totalNetWgtB) : 0;
 
-        const amtGrowth = totalNetAmtB ? ((totalNetAmtA - totalNetAmtB) / totalNetAmtB) * 100 : (totalNetAmtA ? 100 : 0);
-        const wgtGrowth = totalNetWgtB ? ((totalNetWgtA - totalNetWgtB) / totalNetWgtB) * 100 : (totalNetWgtA ? 100 : 0);
-        const feeGrowth = avgFeeB ? ((avgFeeA - avgFeeB) / avgFeeB) * 100 : (avgFeeA ? 100 : 0);
+        const calcRendererPct = (a, b) => (b !== 0 ? ((a - b) / Math.abs(b)) * 100 : (a > 0 ? 100 : (a < 0 ? -100 : 0)));
+        const amtGrowth = calcRendererPct(totalNetAmtA, totalNetAmtB);
+        const wgtGrowth = calcRendererPct(totalNetWgtA, totalNetWgtB);
+        const feeGrowth = calcRendererPct(avgFeeA, avgFeeB);
 
         card1Title = "مقایسه مبلغ فروش کل (ریال)";
-        card1Value = `${amtGrowth >= 0 ? '+' : ''}${amtGrowth.toFixed(1)}%`;
+        card1Value = `${amtGrowth > 0 ? '+' : ''}${amtGrowth.toFixed(1)}%`;
         card1Sub = `A: ${pdfFormatNumber(Math.round(totalNetAmtA))} | B: ${pdfFormatNumber(Math.round(totalNetAmtB))}`;
 
         card2Title = "مقایسه وزن فروش کل (ک‌گ)";
-        card2Value = `${wgtGrowth >= 0 ? '+' : ''}${wgtGrowth.toFixed(1)}%`;
+        card2Value = `${wgtGrowth > 0 ? '+' : ''}${wgtGrowth.toFixed(1)}%`;
         card2Sub = `A: ${totalNetWgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} | B: ${totalNetWgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`;
 
         card3Title = "مقایسه فی متوسط نهایی";
-        card3Value = `${feeGrowth >= 0 ? '+' : ''}${feeGrowth.toFixed(1)}%`;
+        card3Value = `${feeGrowth > 0 ? '+' : ''}${feeGrowth.toFixed(1)}%`;
         card3Sub = `A: ${pdfFormatNumber(Math.round(avgFeeA))} | B: ${pdfFormatNumber(Math.round(avgFeeB))}`;
 
         card4Title = "تحلیل انحراف عملکرد";
-        if (amtGrowth > 0 && wgtGrowth > 0) {
+        if (totalNetAmtA === 0 && totalNetWgtA === 0 && totalNetAmtB === 0 && totalNetWgtB === 0) {
+          card4Value = "بدون تراکنش";
+          card4Sub = "در هر دو بازه فروشی ثبت نشده است";
+        } else if (totalNetAmtB === 0 && totalNetWgtB === 0 && (totalNetAmtA > 0 || totalNetWgtA > 0)) {
+          card4Value = "فروش دوره اول (B صفر)";
+          card4Sub = "دوره دوم فاقد فروش ثبت‌شده است";
+        } else if (amtGrowth > 0 && wgtGrowth > 0) {
           card4Value = "رشد متوازن";
           card4Sub = "افزایش همزمان حجم و درآمد";
         } else if (amtGrowth > 0 && wgtGrowth <= 0) {

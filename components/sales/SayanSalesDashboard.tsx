@@ -183,6 +183,13 @@ function formatWeight(kg: number): string {
   return kg.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
 }
 
+function calcComparePct(valA: number, valB: number): number {
+  if (valB !== 0) return ((valA - valB) / Math.abs(valB)) * 100;
+  if (valA > 0) return 100;
+  if (valA < 0) return -100;
+  return 0;
+}
+
 function toShamsiStr(dateIso: string): string {
   if (!dateIso) return '-';
   try {
@@ -354,9 +361,12 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
           csvContent += `${idx + 1},"${c.customerName}",${c.invoiceCount},${c.salesWgt},${c.retWgt},${c.netWgt},${c.salesAmt},${c.retAmt},${c.netAmt},${Math.round(c.netFee)},${c.sharePct.toFixed(1)}%\n`;
         });
       } else if (activeTab === 'compare' && comparisonMetrics) {
-        csvContent += 'عنوان کالا / گروه,فروش خالص A (ریال),فروش خالص B (ریال),وزن A (ک‌گ),وزن B (ک‌گ),فی A (ریال),فی B (ریال),اختلاف مبلغ,درصد رشد/افت\n';
-        comparisonMetrics.compareRows.forEach(row => {
-          csvContent += `"${row.catName}",${row.netAmtA},${row.netAmtB},${row.netWgtA},${row.netWgtB},${Math.round(row.netFeeA)},${Math.round(row.netFeeB)},${row.diffAmt},${row.growthPct.toFixed(1)}%\n`;
+        const isItems = compareModeType === 'items';
+        const rows = isItems ? comparisonMetrics.compareItemRows : comparisonMetrics.compareGroupRows;
+        csvContent += `${isItems ? 'نام کالا' : 'گروه اصلی کالا'},فروش خالص A (ریال),فروش خالص B (ریال),وزن A (ک‌گ),وزن B (ک‌گ),فی A (ریال),فی B (ریال),اختلاف مبلغ,درصد رشد/افت\n`;
+        rows.forEach((row: any) => {
+          const name = isItems ? row.itemName : row.catName;
+          csvContent += `"${name}",${row.netAmtA},${row.netAmtB},${row.netWgtA},${row.netWgtB},${Math.round(row.netFeeA)},${Math.round(row.netFeeB)},${row.diffAmt},${row.growthPct.toFixed(1)}%\n`;
         });
       }
       const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
@@ -843,13 +853,14 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
   // COMPARISON COMPUTATIONS (Period A vs Period B)
   // ----------------------------------------------------------------------
   const comparisonMetrics = useMemo(() => {
-    if (!compareMode || !compareDataB || compareDataB.length === 0) return null;
+    if (!compareMode) return null;
 
     let netAmtB = 0, netWgtB = 0, salesAmtB = 0, retAmtB = 0, salesWgtB = 0, retWgtB = 0;
     const catMapB = new Map<string, { salesWgt: number; salesAmt: number; retWgt: number; retAmt: number; }>();
     const itemMapB = new Map<string, { itemCode: string; itemName: string; groupName: string; majorCategory: string; salesQty: number; salesAmt: number; returnQty: number; returnAmt: number; }>();
 
-    const filteredB = compareDataB.filter(row => {
+    const safeCompareDataB = Array.isArray(compareDataB) ? compareDataB : [];
+    const filteredB = safeCompareDataB.filter(row => {
       if (invoiceFilter === 'official' && row.isOfficial !== true) return false;
       if (invoiceFilter === 'unofficial' && row.isOfficial === true) return false;
       if (excludeOther && !row.GroupName && !row.ItemName) return false;
@@ -913,13 +924,13 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
     const avgFeeA = processedMetrics.rangeNetFee;
 
     const amtDiff = netAmtA - netAmtB;
-    const amtGrowthPct = netAmtB ? ((amtDiff / netAmtB) * 100) : 0;
+    const amtGrowthPct = calcComparePct(netAmtA, netAmtB);
 
     const wgtDiff = netWgtA - netWgtB;
-    const wgtGrowthPct = netWgtB ? ((wgtDiff / netWgtB) * 100) : 0;
+    const wgtGrowthPct = calcComparePct(netWgtA, netWgtB);
 
     const feeDiff = avgFeeA - avgFeeB;
-    const feeGrowthPct = avgFeeB ? ((feeDiff / avgFeeB) * 100) : 0;
+    const feeGrowthPct = calcComparePct(avgFeeA, avgFeeB);
 
     const getVariance = (dAmt: number, dWgt: number, dFee: number) => {
       if (dAmt > 0 && dWgt > 0 && dFee > 0) return { label: 'رشد متوازن (نرخ + حجم)', color: 'bg-emerald-100 text-emerald-800 border-emerald-300' };
@@ -948,9 +959,9 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
       const catBNetFee = catBNetWgt > 0 ? (catBNetAmt / catBNetWgt) : 0;
 
       const diffAmt = catA.netAmt - catBNetAmt;
-      const growthPct = catBNetAmt ? ((diffAmt / catBNetAmt) * 100) : 0;
+      const growthPct = calcComparePct(catA.netAmt, catBNetAmt);
       const diffWgt = catA.netWgt - catBNetWgt;
-      const wgtGrowthPctRow = catBNetWgt ? ((diffWgt / catBNetWgt) * 100) : 0;
+      const wgtGrowthPctRow = calcComparePct(catA.netWgt, catBNetWgt);
       const diffFee = catA.netFee - catBNetFee;
 
       const sharePctA = netAmtA > 0 ? ((catA.netAmt / netAmtA) * 100) : 0;
@@ -979,7 +990,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         diffWgt,
         wgtGrowthPctRow,
         wgtGrowthPct: wgtGrowthPctRow,
-        feeGrowthPct: catBNetFee ? ((diffFee / catBNetFee) * 100) : 0,
+        feeGrowthPct: calcComparePct(catA.netFee, catBNetFee),
         diffFee,
         variance: getVariance(diffAmt, diffWgt, diffFee)
       };
@@ -1006,7 +1017,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
       const netFeeB_row = netWgtB_row > 0 ? (netAmtB_row / netWgtB_row) : 0;
 
       const diffAmt = itemA.netAmt - netAmtB_row;
-      const growthPct = netAmtB_row ? ((diffAmt / netAmtB_row) * 100) : 0;
+      const growthPct = calcComparePct(itemA.netAmt, netAmtB_row);
       const diffWgt = itemA.netQty - netWgtB_row;
       const diffFee = itemA.netFee - netFeeB_row;
 
@@ -1403,6 +1414,18 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
       const isItems = compareModeType === 'items';
       const rows = isItems ? comparisonMetrics.compareItemRows : comparisonMetrics.compareGroupRows;
       const compareExtra = 'مقایسه با دوره B: از ' + (salesDateFromB || '---') + ' تا ' + (salesDateToB || '---');
+      const fmtPct = (v: number) => `${v > 0 ? '+' : ''}${v.toFixed(1)}%`;
+
+      const rowsHtml = rows.length > 0
+        ? rows.map((r: any, idx: number) => {
+            const feeA = r.netFeeA || (r.netWgtA > 0 ? r.netAmtA / r.netWgtA : 0);
+            const feeB = r.netFeeB || (r.netWgtB > 0 ? r.netAmtB / r.netWgtB : 0);
+            const wPct = calcComparePct(r.netWgtA, r.netWgtB);
+            const aPct = calcComparePct(r.netAmtA, r.netAmtB);
+            const fPct = calcComparePct(feeA, feeB);
+            return '<tr><td>' + (idx + 1) + '</td><td style="text-align: right; font-weight: 900;">' + (r.itemName || r.catName || 'سایر') + '</td><td>' + formatWeight(r.netWgtA) + '</td><td style="text-align: left; font-family: Tahoma, monospace; font-weight: 900;">' + formatMoney(r.netAmtA) + '</td><td style="text-align: left; font-family: Tahoma, monospace; font-weight: 900;">' + formatMoney(feeA) + '</td><td>' + formatWeight(r.netWgtB) + '</td><td style="text-align: left; font-family: Tahoma, monospace; font-weight: 900;">' + formatMoney(r.netAmtB) + '</td><td style="text-align: left; font-family: Tahoma, monospace; font-weight: 900;">' + formatMoney(feeB) + '</td><td>' + fmtPct(wPct) + '</td><td>' + fmtPct(aPct) + '</td><td>' + fmtPct(fPct) + '</td></tr>';
+          }).join('')
+        : '<tr><td colspan="11" style="text-align: center; padding: 14px; color: #64748b;">هیچ تراکنش فروشی در بازه‌های انتخابی ثبت نشده است.</td></tr>';
 
       const docHtml = '<html dir="rtl" lang="fa"><head><meta charset="utf-8"><title>' + title + '</title><style>' + commonPrintStyles + '</style></head><body>' +
         buildHeaderHtml(title, compareExtra) +
@@ -1414,15 +1437,8 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
         '<div class="kpi-card"><div class="kpi-title">فروش خالص دوره B</div><div class="kpi-val">' + formatMoney(comparisonMetrics.netAmtB) + ' ریال</div></div>' +
         '<div class="kpi-card"><div class="kpi-title">فی میانگین دوره B</div><div class="kpi-val">' + formatMoney(comparisonMetrics.avgFeeB) + ' ریال</div></div></div>' +
         '<table><thead><tr><th>#</th><th style="text-align: right;">' + (isItems ? 'نام کالا' : 'گروه اصلی کالا') + '</th><th>وزن خالص A (ک‌گ)</th><th>مبلغ خالص A (ریال)</th><th>فی میانگین A (ریال)</th><th>وزن خالص B (ک‌گ)</th><th>مبلغ خالص B (ریال)</th><th>فی میانگین B (ریال)</th><th>تغییر وزن %</th><th>تغییر مبلغ %</th><th>تغییر فی %</th></tr></thead><tbody>' +
-        rows.map((r: any, idx: number) => {
-          const feeA = r.netFeeA || (r.netWgtA > 0 ? r.netAmtA / r.netWgtA : 0);
-          const feeB = r.netFeeB || (r.netWgtB > 0 ? r.netAmtB / r.netWgtB : 0);
-          const wPct = r.netWgtB > 0 ? (((r.netWgtA - r.netWgtB) / r.netWgtB) * 100).toFixed(1) : (r.netWgtA > 0 ? '+100.0' : '0.0');
-          const aPct = r.netAmtB > 0 ? (((r.netAmtA - r.netAmtB) / r.netAmtB) * 100).toFixed(1) : (r.netAmtA > 0 ? '+100.0' : '0.0');
-          const fPct = feeB > 0 ? (((feeA - feeB) / feeB) * 100).toFixed(1) : (feeA > 0 ? '+100.0' : '0.0');
-          return '<tr><td>' + (idx + 1) + '</td><td style="text-align: right; font-weight: 900;">' + (r.itemName || r.catName || 'سایر') + '</td><td>' + formatWeight(r.netWgtA) + '</td><td style="text-align: left; font-family: Tahoma, monospace; font-weight: 900;">' + formatMoney(r.netAmtA) + '</td><td style="text-align: left; font-family: Tahoma, monospace; font-weight: 900;">' + formatMoney(feeA) + '</td><td>' + formatWeight(r.netWgtB) + '</td><td style="text-align: left; font-family: Tahoma, monospace; font-weight: 900;">' + formatMoney(r.netAmtB) + '</td><td style="text-align: left; font-family: Tahoma, monospace; font-weight: 900;">' + formatMoney(feeB) + '</td><td>' + wPct + '%</td><td>' + aPct + '%</td><td>' + fPct + '%</td></tr>';
-        }).join('') +
-        '<tr class="total"><td colspan="2" style="text-align: right;">جمع کل</td><td>' + formatWeight(comparisonMetrics.netWgtA) + '</td><td style="text-align: left; font-family: Tahoma, monospace;">' + formatMoney(comparisonMetrics.netAmtA) + '</td><td style="text-align: left; font-family: Tahoma, monospace;">' + formatMoney(comparisonMetrics.avgFeeA) + '</td><td>' + formatWeight(comparisonMetrics.netWgtB) + '</td><td style="text-align: left; font-family: Tahoma, monospace;">' + formatMoney(comparisonMetrics.netAmtB) + '</td><td style="text-align: left; font-family: Tahoma, monospace;">' + formatMoney(comparisonMetrics.avgFeeB) + '</td><td>' + comparisonMetrics.wgtGrowthPct.toFixed(1) + '%</td><td>' + comparisonMetrics.amtGrowthPct.toFixed(1) + '%</td><td>' + comparisonMetrics.feeGrowthPct.toFixed(1) + '%</td></tr></tbody></table></body></html>';
+        rowsHtml +
+        '<tr class="total"><td colspan="2" style="text-align: right;">جمع کل</td><td>' + formatWeight(comparisonMetrics.netWgtA) + '</td><td style="text-align: left; font-family: Tahoma, monospace;">' + formatMoney(comparisonMetrics.netAmtA) + '</td><td style="text-align: left; font-family: Tahoma, monospace;">' + formatMoney(comparisonMetrics.avgFeeA) + '</td><td>' + formatWeight(comparisonMetrics.netWgtB) + '</td><td style="text-align: left; font-family: Tahoma, monospace;">' + formatMoney(comparisonMetrics.netAmtB) + '</td><td style="text-align: left; font-family: Tahoma, monospace;">' + formatMoney(comparisonMetrics.avgFeeB) + '</td><td>' + fmtPct(comparisonMetrics.wgtGrowthPct) + '</td><td>' + fmtPct(comparisonMetrics.amtGrowthPct) + '</td><td>' + fmtPct(comparisonMetrics.feeGrowthPct) + '</td></tr></tbody></table></body></html>';
       return { htmlContent: docHtml, title, filename, orientation };
     }
 
@@ -3950,15 +3966,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
               <RefreshCw className="w-8 h-8 text-blue-500 animate-spin mx-auto mb-3" />
               <p className="text-xs text-slate-600 font-bold">در حال دریافت و تحلیل آماری داده‌های بازه دوم از سیستم سایان ERP...</p>
             </div>
-          ) : !compareDataB || compareDataB.length === 0 ? (
-            <div className="p-8 text-center bg-slate-50 border border-slate-200 rounded-2xl">
-              <AlertCircle className="w-12 h-12 text-amber-500 mx-auto mb-3" />
-              <h4 className="text-sm font-extrabold text-slate-800">هیچ تراکنشی در بازه دوم یافت نشد</h4>
-              <p className="text-xs text-slate-500 max-w-sm mx-auto mt-1 mb-4">
-                تراکنشی در تاریخ‌های مشخص شده برای بازه دوم در سیستم ERP یافت نشد. می‌توانید با دکمه‌های میانبر (مثلا همسان سال قبل) بازه دیگری انتخاب کنید.
-              </p>
-            </div>
-          ) : comparisonMetrics && comparisonMetrics.compareGroupRows.length === 0 && comparisonMetrics.compareItemRows.length === 0 ? (
+          ) : excludedSalesGroups.length > 0 && comparisonMetrics && comparisonMetrics.compareGroupRows.length === 0 && comparisonMetrics.compareItemRows.length === 0 ? (
             <div className="p-8 text-center bg-amber-50/90 border-2 border-amber-300 rounded-2xl space-y-3">
               <AlertCircle className="w-12 h-12 text-amber-600 mx-auto" />
               <h4 className="text-sm font-black text-amber-900">تمامی {excludedSalesGroups.length} گروه کالایی از گزارش مقایسه‌ای مستثنی شده‌اند!</h4>
@@ -3976,6 +3984,18 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
             </div>
           ) : (
             <>
+              {(!compareDataB || compareDataB.length === 0) && (
+                <div className="flex items-start gap-3 p-3.5 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs">
+                  <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                  <div className="space-y-0.5">
+                    <div className="font-black">فروش دوره دوم (بازه تطبیقی {salesDateFromB || '---'} تا {salesDateToB || '---'}) صفر است</div>
+                    <p className="text-[11px] text-amber-800 leading-relaxed">
+                      در این بازه زمانی هیچ تراکنش فروشی در سایان ثبت نشده است؛ بنابراین مقادیر دوره B برابر صفر لحاظ شده و امکان دریافت PDF و ارسال گزارش مقایسه‌ای به گروه برقرار است.
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* COMPARISON METRICS SUMMARY CARDS */}
               {comparisonMetrics && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
@@ -3988,7 +4008,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                         comparisonMetrics.amtGrowthPct >= 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
                       }`}>
                         {comparisonMetrics.amtGrowthPct >= 0 ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
-                        {comparisonMetrics.amtGrowthPct.toFixed(1)}%
+                        {comparisonMetrics.amtGrowthPct > 0 ? '+' : ''}{comparisonMetrics.amtGrowthPct.toFixed(1)}%
                       </span>
                     </div>
                     <div className="text-lg font-black text-slate-900 mt-2 font-mono">
@@ -4007,7 +4027,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                         comparisonMetrics.wgtGrowthPct >= 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
                       }`}>
                         {comparisonMetrics.wgtGrowthPct >= 0 ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
-                        {comparisonMetrics.wgtGrowthPct.toFixed(1)}%
+                        {comparisonMetrics.wgtGrowthPct > 0 ? '+' : ''}{comparisonMetrics.wgtGrowthPct.toFixed(1)}%
                       </span>
                     </div>
                     <div className="text-lg font-black text-slate-900 mt-2 font-mono">
@@ -4026,7 +4046,7 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                         comparisonMetrics.feeGrowthPct >= 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
                       }`}>
                         {comparisonMetrics.feeGrowthPct >= 0 ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
-                        {comparisonMetrics.feeGrowthPct.toFixed(1)}%
+                        {comparisonMetrics.feeGrowthPct > 0 ? '+' : ''}{comparisonMetrics.feeGrowthPct.toFixed(1)}%
                       </span>
                     </div>
                     <div className="text-lg font-black text-slate-900 mt-2 font-mono">
@@ -4098,7 +4118,13 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {comparisonMetrics?.compareGroupRows.map((row, idx) => (
+                        {!comparisonMetrics || comparisonMetrics.compareGroupRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={12} className="p-8 text-center text-slate-400 font-bold">
+                              هیچ تراکنش فروشی در دو بازه انتخابی ثبت نشده است.
+                            </td>
+                          </tr>
+                        ) : comparisonMetrics.compareGroupRows.map((row, idx) => (
                           <tr key={idx} className="hover:bg-slate-50 transition-colors">
                             <td className="p-3 text-center text-slate-400 font-mono">{idx + 1}</td>
                             <td className="p-3 font-bold text-slate-900">{row.catName}</td>
@@ -4147,7 +4173,13 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-100">
-                        {comparisonMetrics?.compareItemRows.map((item, idx) => (
+                        {!comparisonMetrics || comparisonMetrics.compareItemRows.length === 0 ? (
+                          <tr>
+                            <td colSpan={12} className="p-8 text-center text-slate-400 font-bold">
+                              هیچ تراکنش فروشی در دو بازه انتخابی ثبت نشده است.
+                            </td>
+                          </tr>
+                        ) : comparisonMetrics.compareItemRows.map((item, idx) => (
                           <tr key={idx} className="hover:bg-slate-50 transition-colors">
                             <td className="p-3 text-center text-slate-400 font-mono">{idx + 1}</td>
                             <td className="p-3 font-bold text-slate-900">{item.itemName}</td>
@@ -4183,7 +4215,11 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                 {/* Mobile View (No Horizontal Scrolling) */}
                 <div className="block md:hidden divide-y divide-slate-100 bg-white p-3.5 space-y-3.5 max-h-[650px] overflow-y-auto">
                   {compareModeType === 'groups' ? (
-                    comparisonMetrics?.compareGroupRows.map((row, idx) => (
+                    !comparisonMetrics || comparisonMetrics.compareGroupRows.length === 0 ? (
+                      <div className="p-6 text-center text-xs font-bold text-slate-400">
+                        هیچ تراکنش فروشی در دو بازه انتخابی ثبت نشده است.
+                      </div>
+                    ) : comparisonMetrics.compareGroupRows.map((row, idx) => (
                       <div key={idx} className="bg-slate-50/60 rounded-xl border border-slate-100 p-3.5 space-y-2.5">
                         <div className="flex justify-between items-start gap-2 border-b border-slate-200/50 pb-2">
                           <div>
@@ -4243,7 +4279,11 @@ export const SayanSalesDashboard: React.FC<SayanSalesDashboardProps> = ({
                       </div>
                     ))
                   ) : (
-                    comparisonMetrics?.compareItemRows.map((item, idx) => (
+                    !comparisonMetrics || comparisonMetrics.compareItemRows.length === 0 ? (
+                      <div className="p-6 text-center text-xs font-bold text-slate-400">
+                        هیچ تراکنش فروشی در دو بازه انتخابی ثبت نشده است.
+                      </div>
+                    ) : comparisonMetrics.compareItemRows.map((item, idx) => (
                       <div key={idx} className="bg-slate-50/60 rounded-xl border border-slate-100 p-3.5 space-y-2.5">
                         <div className="flex justify-between items-start gap-2 border-b border-slate-200/50 pb-2">
                           <div>

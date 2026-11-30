@@ -25,25 +25,27 @@ export const CustomerExitNotificationConfig: React.FC<Props> = ({
     const surveyUrl = settings.customerSurveyUrl || '';
     const inviteText = settings.customerExitBotInviteText || '';
 
-    // Generate formatted preview of bot links
+    // Generate formatted preview of bot links with survey deep-link payload
+    const cleanHandle = (raw: string, domain: string) => {
+        const s = raw.trim();
+        if (!s) return '';
+        if (s.startsWith('http://') || s.startsWith('https://')) return s.replace(/\/+$/, '');
+        return `https://${domain}/${s.startsWith('@') ? s.slice(1) : s}`;
+    };
     const previewBotLinks: string[] = [];
     if (baleUrl.trim()) {
-        const cleanBale = baleUrl.trim().startsWith('http') 
-            ? baleUrl.trim() 
-            : (baleUrl.trim().startsWith('@') ? `https://ble.ir/${baleUrl.trim().slice(1)}` : `https://ble.ir/${baleUrl.trim()}`);
-        previewBotLinks.push(`🔹 ربات بله: ${cleanBale}`);
+        const cleanBale = cleanHandle(baleUrl, 'ble.ir');
+        previewBotLinks.push(`🔹 ربات بله (ثبت امتیاز + فاکتور): ${cleanBale}?start=survey_1240`);
     }
     if (telegramUrl.trim()) {
-        const cleanTg = telegramUrl.trim().startsWith('http') 
-            ? telegramUrl.trim() 
-            : (telegramUrl.trim().startsWith('@') ? `https://t.me/${telegramUrl.trim().slice(1)}` : `https://t.me/${telegramUrl.trim()}`);
-        previewBotLinks.push(`🔹 ربات تلگرام: ${cleanTg}`);
+        const cleanTg = cleanHandle(telegramUrl, 't.me');
+        previewBotLinks.push(`🔹 ربات تلگرام (ثبت امتیاز + فاکتور): ${cleanTg}?start=survey_1240`);
     }
     if (otherUrl.trim()) {
         previewBotLinks.push(`🔹 سامانه / سایر پیام‌رسان‌ها: ${otherUrl.trim()}`);
     }
 
-    const defaultInvite = inviteText.trim() || 'جهت پیگیری آنلاین بار، دریافت فاکتورها، مانده حساب و ثبت سفارشات، می‌توانید از ربات‌های هوشمند ما استفاده فرمایید:';
+    const defaultInvite = inviteText.trim() || 'با ورود به ربات هوشمند کارخانه (+۵۰ امتیاز باشگاه مشتریان) علاوه بر دریافت فوری PDF فاکتورها و مانده حساب، در نظرسنجی ۶۰ ثانیه‌ای این ارسال شرکت کنید:';
     const effectiveSurvey = surveyUrl.trim() || `${(settings.appBaseUrl || 'https://dlkam.ir').replace(/\/+$/, '')}/#customer-survey?id=1240`;
 
     const sampleMessage = 
@@ -68,8 +70,8 @@ export const CustomerExitNotificationConfig: React.FC<Props> = ({
   ▫️ ۲. نخ ملانژ پنبه (۴۰ کارتن | ۸۵۰ کیلوگرم)
 
 ✅ محموله شما با مشخصات فوق با موفقیت بارگیری و از کارخانه خارج گردید. تصویر فاکتور رسمی خروج کالا نیز پیوست می‌باشد.
-${previewBotLinks.length > 0 ? `\n🤖 *${defaultInvite}*\n` + previewBotLinks.join('\n') : ''}
-⭐ *فرم نظرسنجی و ارزیابی کیفیت محصولات و خدمات:*
+${previewBotLinks.length > 0 ? `\n🎁 *${defaultInvite}*\n` + previewBotLinks.join('\n') : ''}
+🌐 *یا تکمیل سریع نظرسنجی در مرورگر:*
 ${effectiveSurvey}
 
 با سپاس از اعتماد و خرید شما 🙏`;
@@ -200,7 +202,7 @@ ${effectiveSurvey}
                         <span>متن سرتیتر دعوت به ربات در پیام مشتری (اختیاری)</span>
                     </span>
                     <span className="text-[10px] text-gray-400 font-normal">
-                        پیش‌فرض: «جهت پیگیری آنلاین بار، دریافت فاکتورها، مانده حساب و ثبت سفارشات...»
+                        پیش‌فرض: «با ورود به ربات هوشمند (+۵۰ امتیاز باشگاه و دریافت فاکتور PDF)...»
                     </span>
                 </label>
                 <input
@@ -210,6 +212,40 @@ ${effectiveSurvey}
                     placeholder="متن دلخواه قبل از لیست لینک‌ها بنویسید یا برای استفاده از متن پیش‌فرض سیستم خالی بگذارید..."
                     className="w-full border border-gray-200 dark:border-gray-700 rounded-lg p-2.5 text-xs bg-gray-50/50 dark:bg-gray-900 focus:bg-white dark:focus:bg-gray-900 focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500 transition-all"
                 />
+            </div>
+
+            {/* Smart Reminder Follow-up Settings */}
+            <div className="bg-white dark:bg-gray-800/80 p-3.5 rounded-xl border border-amber-200 dark:border-amber-800/40 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <label className="flex items-start sm:items-center gap-2.5 cursor-pointer select-none">
+                    <input
+                        type="checkbox"
+                        checked={settings.surveyReminderEnabled !== false}
+                        onChange={(e) => setSettings({ ...settings, surveyReminderEnabled: e.target.checked })}
+                        className="mt-0.5 sm:mt-0 w-4 h-4 accent-emerald-600 rounded cursor-pointer"
+                    />
+                    <div>
+                        <span className="text-xs font-bold text-gray-800 dark:text-gray-100 block">
+                            یادآور هوشمند تکمیل نظرسنجی و دعوت به باشگاه مشتریان
+                        </span>
+                        <span className="text-[11px] text-gray-500 dark:text-gray-400">
+                            در صورت تکمیل‌نشدن نظرسنجی پس از خروج بار، تنها یک‌بار یادآور محترمانه به همراه لینک مستقیم بات ارسال می‌شود.
+                        </span>
+                    </div>
+                </label>
+
+                <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-xs font-bold text-gray-600 dark:text-gray-300">تاخیر ارسال:</span>
+                    <select
+                        value={Number(settings.surveyReminderDelayHours) || 24}
+                        disabled={settings.surveyReminderEnabled === false}
+                        onChange={(e) => setSettings({ ...settings, surveyReminderDelayHours: Number(e.target.value) })}
+                        className="min-h-[38px] px-3 py-1.5 border border-gray-200 dark:border-gray-700 rounded-lg bg-gray-50 dark:bg-gray-900 text-xs font-bold text-gray-800 dark:text-gray-100 disabled:opacity-50"
+                    >
+                        <option value={12}>۱۲ ساعت بعد</option>
+                        <option value={24}>۲۴ ساعت بعد (پیشنهادی)</option>
+                        <option value={48}>۴۸ ساعت بعد</option>
+                    </select>
+                </div>
             </div>
 
             {/* Live WhatsApp Preview */}

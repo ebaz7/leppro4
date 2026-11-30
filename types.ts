@@ -377,7 +377,17 @@ export interface CustomerTicket {
   chatId: string | number;
   platform: string;
   customerName?: string;
+  customerMobile?: string;
   subject?: string;
+  priority?: 'NORMAL' | 'HIGH' | 'URGENT';
+  source?: 'bot' | 'web' | 'survey_auto_recovery';
+  linkedSurveyId?: string;
+  permitNumber?: string;
+  npsScore?: number;
+  csatAvg?: number;
+  recoveryOutcome?: string;
+  recoveryNote?: string;
+  ticketRating?: number;
   messages: TicketMessage[];
   status: 'OPEN' | 'CLOSED';
   createdAt: number;
@@ -601,9 +611,11 @@ export interface SystemSettings {
   meetingRoles?: string[];
   mobileNavOrder?: string[];
   
-  // CRM / SALES
+  // CRM / SALES & DIGITAL MARKETING SURVEY
   salesContacts?: SalesContact[];
   birthdayGreetingTemplate?: BirthdayGreetingTemplate;
+  surveyReminderEnabled?: boolean;
+  surveyReminderDelayHours?: number;
   
   // SYSTEM & PWA / WEB AUTO-UPDATER SETTINGS
   systemVersion?: string;
@@ -719,6 +731,106 @@ export interface SalesContact {
     sayanPersonName?: string;
     sayanMobile?: string;
     autoNotifyOnExit?: boolean;
+    discoveryChannel?: string;
+    monthlyVolumeBracket?: string;
+    interestedProducts?: string[];
+    loyaltyTier?: string;
+    loyaltyPoints?: number;
+    lastNpsScore?: number;
+    lastNpsCategory?: 'promoter' | 'passive' | 'detractor';
+}
+
+export interface CustomerFeedback {
+    id: string;
+    permitNumber: string;
+    inviteToken?: string;
+    source: 'telegram_bot' | 'bale_bot' | 'web_portal' | 'ticket_micro';
+    customerKey?: string;
+    customerName: string;
+    customerPhone?: string;
+    accountCode?: string;
+    chatId?: string;
+    platform?: string;
+    qualityRating: number;
+    deliveryRating: number;
+    courtesyRating: number;
+    supportRating: number;
+    overallRating: number;
+    csatAvg: number;
+    npsScore: number;
+    npsCategory: 'promoter' | 'passive' | 'detractor';
+    cesScore: number;
+    discoveryChannel?: string;
+    topBuyingDriver?: string;
+    competitorBenchmark?: string;
+    priceSensitivity?: string;
+    repurchaseIntent?: string;
+    monthlyVolumeBracket?: string;
+    interestedProducts?: string[];
+    comment?: string;
+    invoiceAmount?: number;
+    loyaltyPointsAwarded?: number;
+    autoTicketId?: string;
+    submittedAt: string;
+}
+
+export interface LoyaltyLedgerEntry {
+    id: string;
+    customerKey: string;
+    customerName?: string;
+    customerPhone?: string;
+    accountCode?: string;
+    eventType: 'BOT_JOIN' | 'SURVEY_COMPLETE' | 'TICKET_MICRO_CSAT' | 'REFERRAL_BONUS' | 'MANUAL_ADJUST' | 'REWARD_REDEEM';
+    points: number;
+    referenceId: string;
+    note?: string;
+    createdAt: number;
+}
+
+export interface Customer360Profile {
+    customerKey: string;
+    name: string;
+    mobile?: string;
+    accountCode?: string;
+    sayanPersonCode?: string;
+    sayanTafsiliCode?: string;
+    telegramConnected: boolean;
+    baleConnected: boolean;
+    telegramId?: string;
+    baleId?: string;
+    loyaltyPoints: number;
+    loyaltyTier: 'برنزی' | 'نقره‌ای' | 'طلایی' | 'الماس';
+    nextTier?: string | null;
+    pointsToNext: number;
+    permitsCount: number;
+    totalOrderAmount: number;
+    surveysCount: number;
+    latestNps?: number | null;
+    latestNpsCategory?: 'promoter' | 'passive' | 'detractor' | null;
+    avgCsat?: number | null;
+    avgCes?: number | null;
+    discoveryChannel?: string;
+    topBuyingDriver?: string;
+    priceSensitivity?: string;
+    repurchaseIntent?: string;
+    monthlyVolumeBracket?: string;
+    interestedProducts: string[];
+    openTicketsCount: number;
+    totalTicketsCount: number;
+    segment: 'مروج وفادار' | 'مشتری کلیدی پایدار' | 'در معرض ریزش / ناراضی' | 'نیازمند جذب به ربات';
+    lastInteractionAt?: number;
+}
+
+export interface MarketingCampaignRecord {
+    id: string;
+    title: string;
+    segment: string;
+    platform: string;
+    message: string;
+    recipientCount: number;
+    sentCount: number;
+    createdBy?: string;
+    createdAt: number;
 }
 
 

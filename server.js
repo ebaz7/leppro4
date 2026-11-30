@@ -43,7 +43,7 @@ import archiver from 'archiver';
 import AdmZip from 'adm-zip';
 import webpush from 'web-push';
 import * as utils from './backend/utils.js';
-import { notifyExitPermitStep, notifyCustomerCargoExit, notifyPaymentOrderStep, notifyWarehouseBijak, notifyMeetingAnnouncement, notifyMeetingMinutes, notifyPurchaseRequestStep, runDailyReport, generateAndSendComparisonPDF, notifySecretariatLetter, getCustomerBalancesData, fetchProcessedSayanSalesData, normalizeToYmdStrings, isActualProduct, classifyMajorCategory, sendTreasuryChequesReport, notifyDriverPayment } from './backend/bot-core.js';
+import { notifyExitPermitStep, notifyCustomerCargoExit, notifyPaymentOrderStep, notifyWarehouseBijak, notifyMeetingAnnouncement, notifyMeetingMinutes, notifyPurchaseRequestStep, runDailyReport, generateAndSendComparisonPDF, notifySecretariatLetter, getCustomerBalancesData, fetchProcessedSayanSalesData, normalizeToYmdStrings, isActualProduct, classifyMajorCategory, sendTreasuryChequesReport, notifyDriverPayment, notifyAutoRecoveryTicketAlert } from './backend/bot-core.js';
 import * as telegram from './backend/telegram.js';
 import * as bale from './backend/bale.js';
 import * as Renderer from './backend/renderer.js';
@@ -67,6 +67,7 @@ import * as corePg from './backend/core-pg-repository.js';
 import * as coreBackupMgr from './backend/core-backup-manager.js';
 import * as compactCodec from './backend/compact-backup-codec.js';
 import * as activityLogger from './backend/activity-logger.js';
+import * as customerMarketing from './backend/customer-marketing-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -1244,7 +1245,17 @@ const setupWarehouseInventoryDailySync = () => {
     });
 };
 
+let surveyReminderSweepTimer = null;
+
 const setupLegacyDailyReports = () => {
+    if (!surveyReminderSweepTimer) {
+        surveyReminderSweepTimer = setInterval(() => {
+            customerMarketing.runSurveyReminderSweep().catch(err => {
+                console.warn('[Survey Reminder Sweep] Warning:', err?.message);
+            });
+        }, 30 * 60 * 1000);
+    }
+
     // Schedule daily reports for 23:45 Tehran time
     // Cron runs in UTC. Tehran is UTC+3:30. So 23:45 Tehran is 20:15 UTC.
     cron.schedule('15 20 * * *', async () => {
@@ -1992,13 +2003,23 @@ app.post('/api/ai/scan-document', async (req, res) => {
 });
 
 
+function formatComparePct(valA, valB) {
+    if (valB !== 0) {
+        const pct = ((valA - valB) / Math.abs(valB)) * 100;
+        return (pct > 0 ? '+' : '') + pct.toFixed(1) + '%';
+    }
+    if (valA > 0) return '+100.0%';
+    if (valA < 0) return '-100.0%';
+    return '0.0%';
+}
+
 app.post('/api/sayan/sales-report/send-compare', async (req, res) => {
     try {
         const db = getDb();
         const settings = db.settings || {};
         const { chartData, dateFromA, dateToA, dateFromB, dateToB, selectedPlatforms, customTargets } = req.body;
         
-        if (!chartData || chartData.length === 0) {
+        if (!Array.isArray(chartData) || (chartData.length === 0 && !dateFromA && !dateFromB)) {
             return res.status(400).json({ error: 'داده‌ای برای ارسال وجود ندارد' });
         }
 
@@ -2032,18 +2053,6 @@ app.post('/api/sayan/sales-report/send-compare', async (req, res) => {
             totalNetWgtB += wgtB;
             totalNetAmtB += amtB;
 
-            const diffWgt = wgtA - wgtB;
-            const wgtPct = wgtB > 0 ? ((diffWgt / wgtB) * 100).toFixed(1) : (wgtA > 0 ? '+100' : '0');
-            const wgtPctStr = (Number(wgtPct) >= 0 ? '+' : '') + wgtPct + '%';
-
-            const diffAmt = amtA - amtB;
-            const amtPct = amtB > 0 ? ((diffAmt / amtB) * 100).toFixed(1) : (amtA > 0 ? '+100' : '0');
-            const amtPctStr = (Number(amtPct) >= 0 ? '+' : '') + amtPct + '%';
-
-            const diffFee = feeA - feeB;
-            const feePct = feeB > 0 ? ((diffFee / feeB) * 100).toFixed(1) : (feeA > 0 ? '+100' : '0');
-            const feePctStr = (Number(feePct) >= 0 ? '+' : '') + feePct + '%';
-
             return [
                 (idx + 1).toLocaleString('fa-IR'),
                 row.name || row.catName || 'سایر',
@@ -2053,26 +2062,22 @@ app.post('/api/sayan/sales-report/send-compare', async (req, res) => {
                 wgtB.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 }) + ' ک‌گ',
                 Math.round(amtB).toLocaleString('fa-IR') + ' ریال',
                 Math.round(feeB).toLocaleString('fa-IR') + ' ریال',
-                wgtPctStr,
-                amtPctStr,
-                feePctStr
+                formatComparePct(wgtA, wgtB),
+                formatComparePct(amtA, amtB),
+                formatComparePct(feeA, feeB)
             ];
         });
+
+        if (tableRows.length === 0) {
+            tableRows.push(['-', 'بدون تراکنش فروش در بازه‌های انتخابی', '۰ ک‌گ', '۰ ریال', '۰ ریال', '۰ ک‌گ', '۰ ریال', '۰ ریال', '0.0%', '0.0%', '0.0%']);
+        }
         
         const avgFeeA = totalNetWgtA > 0 ? totalNetAmtA / totalNetWgtA : 0;
         const avgFeeB = totalNetWgtB > 0 ? totalNetAmtB / totalNetWgtB : 0;
 
-        const totalDiffWgt = totalNetWgtA - totalNetWgtB;
-        const totalWgtPct = totalNetWgtB > 0 ? ((totalDiffWgt / totalNetWgtB) * 100).toFixed(1) : (totalNetWgtA > 0 ? '+100' : '0');
-        const totalWgtPctStr = (Number(totalWgtPct) >= 0 ? '+' : '') + totalWgtPct + '%';
-
-        const totalDiffAmt = totalNetAmtA - totalNetAmtB;
-        const totalAmtPct = totalNetAmtB > 0 ? ((totalDiffAmt / totalNetAmtB) * 100).toFixed(1) : (totalNetAmtA > 0 ? '+100' : '0');
-        const totalAmtPctStr = (Number(totalAmtPct) >= 0 ? '+' : '') + totalAmtPct + '%';
-
-        const totalDiffFee = avgFeeA - avgFeeB;
-        const totalFeePct = avgFeeB > 0 ? ((totalDiffFee / avgFeeB) * 100).toFixed(1) : (avgFeeA > 0 ? '+100' : '0');
-        const totalFeePctStr = (Number(totalFeePct) >= 0 ? '+' : '') + totalFeePct + '%';
+        const totalWgtPctStr = formatComparePct(totalNetWgtA, totalNetWgtB);
+        const totalAmtPctStr = formatComparePct(totalNetAmtA, totalNetAmtB);
+        const totalFeePctStr = formatComparePct(avgFeeA, avgFeeB);
 
         tableRows.push([
             'جمع کل',
@@ -2185,7 +2190,7 @@ app.post('/api/sayan/sales-report/send-compare', async (req, res) => {
 app.post('/api/sayan/sales-report/download-compare-pdf', async (req, res) => {
     try {
         const { compareType, chartData, dateFromA, dateToA, dateFromB, dateToB } = req.body;
-        if (!chartData || chartData.length === 0) {
+        if (!Array.isArray(chartData) || (chartData.length === 0 && !dateFromA && !dateFromB)) {
             return res.status(400).json({ error: 'داده‌ای برای تولید PDF وجود ندارد' });
         }
 
@@ -2217,17 +2222,9 @@ app.post('/api/sayan/sales-report/download-compare-pdf', async (req, res) => {
             totalNetWgtB += wgtB;
             totalNetAmtB += amtB;
 
-            const diffWgt = wgtA - wgtB;
-            const wgtPct = wgtB > 0 ? ((diffWgt / wgtB) * 100).toFixed(1) : (wgtA > 0 ? '+100' : '0');
-            const wgtPctStr = (Number(wgtPct) >= 0 ? '+' : '') + wgtPct + '%';
-
-            const diffAmt = amtA - amtB;
-            const amtPct = amtB > 0 ? ((diffAmt / amtB) * 100).toFixed(1) : (amtA > 0 ? '+100' : '0');
-            const amtPctStr = (Number(amtPct) >= 0 ? '+' : '') + amtPct + '%';
-
-            const diffFee = feeA - feeB;
-            const feePct = feeB > 0 ? ((diffFee / feeB) * 100).toFixed(1) : (feeA > 0 ? '+100' : '0');
-            const feePctStr = (Number(feePct) >= 0 ? '+' : '') + feePct + '%';
+            const wgtPctStr = formatComparePct(wgtA, wgtB);
+            const amtPctStr = formatComparePct(amtA, amtB);
+            const feePctStr = formatComparePct(feeA, feeB);
 
             if (isItems) {
                 return [
@@ -2260,21 +2257,21 @@ app.post('/api/sayan/sales-report/download-compare-pdf', async (req, res) => {
                 ];
             }
         });
+
+        if (tableRows.length === 0) {
+            tableRows.push(
+                isItems
+                    ? ['-', 'بدون تراکنش فروش در بازه‌های انتخابی', '-', '۰ ک‌گ', '۰ ریال', '۰ ریال', '۰ ک‌گ', '۰ ریال', '۰ ریال', '0.0%', '0.0%', '0.0%']
+                    : ['-', 'بدون تراکنش فروش در بازه‌های انتخابی', '۰ ک‌گ', '۰ ریال', '۰ ریال', '۰ ک‌گ', '۰ ریال', '۰ ریال', '0.0%', '0.0%', '0.0%']
+            );
+        }
         
         const avgFeeA = totalNetWgtA > 0 ? totalNetAmtA / totalNetWgtA : 0;
         const avgFeeB = totalNetWgtB > 0 ? totalNetAmtB / totalNetWgtB : 0;
 
-        const totalDiffWgt = totalNetWgtA - totalNetWgtB;
-        const totalWgtPct = totalNetWgtB > 0 ? ((totalDiffWgt / totalNetWgtB) * 100).toFixed(1) : (totalNetWgtA > 0 ? '+100' : '0');
-        const totalWgtPctStr = (Number(totalWgtPct) >= 0 ? '+' : '') + totalWgtPct + '%';
-
-        const totalDiffAmt = totalNetAmtA - totalNetAmtB;
-        const totalAmtPct = totalNetAmtB > 0 ? ((totalDiffAmt / totalNetAmtB) * 100).toFixed(1) : (totalNetAmtA > 0 ? '+100' : '0');
-        const totalAmtPctStr = (Number(totalAmtPct) >= 0 ? '+' : '') + totalAmtPct + '%';
-
-        const totalDiffFee = avgFeeA - avgFeeB;
-        const totalFeePct = avgFeeB > 0 ? ((totalDiffFee / avgFeeB) * 100).toFixed(1) : (avgFeeA > 0 ? '+100' : '0');
-        const totalFeePctStr = (Number(totalFeePct) >= 0 ? '+' : '') + totalFeePct + '%';
+        const totalWgtPctStr = formatComparePct(totalNetWgtA, totalNetWgtB);
+        const totalAmtPctStr = formatComparePct(totalNetAmtA, totalNetAmtB);
+        const totalFeePctStr = formatComparePct(avgFeeA, avgFeeB);
 
         if (isItems) {
             tableRows.push([
@@ -2309,6 +2306,9 @@ app.post('/api/sayan/sales-report/download-compare-pdf', async (req, res) => {
 
         const compareDateBadge = `دوره A: از ${dateFromA || '---'} تا ${dateToA || '---'} | دوره B: از ${dateFromB || '---'} تا ${dateToB || '---'}`;
         const pdfBuffer = await Renderer.generateReportPDF(title, columns, tableRows, true, compareDateBadge);
+        if (!pdfBuffer) {
+            return res.status(500).json({ error: 'خطا در تولید فایل PDF گزارش مقایسه‌ای.' });
+        }
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `attachment; filename="Compare_Sales_Report_${Date.now()}.pdf"`);
         res.send(pdfBuffer);
@@ -4755,7 +4755,17 @@ export function getComparisonDateRanges(mode = 'yesterday_vs_last_year') {
     const [ygy, ygm, ygd] = yestStr.split('-').map(Number);
     const jYest = jalaali.toJalaali ? jalaali.toJalaali(ygy, ygm, ygd) : { jy: 1404, jm: 6, jd: 1 };
 
-    const formatJ = (jy, jm, jd) => `${jy}/${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`;
+    const getJMonthDays = (jy, jm) => {
+        if (jalaali.jalaaliMonthLength) return jalaali.jalaaliMonthLength(jy, jm);
+        if (jm <= 6) return 31;
+        if (jm <= 11) return 30;
+        const isLeap = jalaali.isLeapJalaaliYear ? jalaali.isLeapJalaaliYear(jy) : false;
+        return isLeap ? 30 : 29;
+    };
+    const formatJ = (jy, jm, jd) => {
+        const safeDay = Math.min(jd, getJMonthDays(jy, jm));
+        return `${jy}/${String(jm).padStart(2, '0')}/${String(safeDay).padStart(2, '0')}`;
+    };
 
     if (mode === 'yesterday_vs_last_year') {
         const dateA = formatJ(jYest.jy, jYest.jm, jYest.jd);
@@ -4810,10 +4820,8 @@ export function getComparisonDateRanges(mode = 'yesterday_vs_last_year') {
             lastJm = 12;
             lastJy -= 1;
         }
-        const isLeapA = jalaali.isLeapJalaaliYear ? jalaali.isLeapJalaaliYear(lastJy) : false;
-        const isLeapB = jalaali.isLeapJalaaliYear ? jalaali.isLeapJalaaliYear(lastJy - 1) : false;
-        const daysInMonth = lastJm <= 6 ? 31 : (lastJm <= 11 ? 30 : (isLeapA ? 30 : 29));
-        const daysInMonthPrev = lastJm <= 6 ? 31 : (lastJm <= 11 ? 30 : (isLeapB ? 30 : 29));
+        const daysInMonth = getJMonthDays(lastJy, lastJm);
+        const daysInMonthPrev = getJMonthDays(lastJy - 1, lastJm);
         
         const dateFromA = formatJ(lastJy, lastJm, 1);
         const dateToA = formatJ(lastJy, lastJm, daysInMonth);
@@ -9349,17 +9357,53 @@ app.post('/api/tickets/:id/reply', async (req, res) => {
     res.json(ticket);
 });
 
-app.put('/api/tickets/:id/status', (req, res) => {
+app.put('/api/tickets/:id/status', async (req, res) => {
     const db = getDb();
     const ticket = (db.tickets || []).find(t => t.id === req.params.id);
     if (!ticket) return res.status(404).json({ error: "Ticket not found" });
-    ticket.status = req.body.status;
+
+    const prevStatus = ticket.status;
+    if (req.body?.status) ticket.status = req.body.status;
+    if (req.body?.recoveryOutcome !== undefined) ticket.recoveryOutcome = String(req.body.recoveryOutcome || '').trim();
+    if (req.body?.recoveryNote !== undefined) ticket.recoveryNote = String(req.body.recoveryNote || '').trim();
     ticket.updatedAt = Date.now();
     saveDb(db);
+
     try {
         const { targetUsernames } = resolveSalesAndManagerUsernames(db);
         notificationQueue.dispatchSSEEvent('ticket_updated', { ticketId: ticket.id, status: ticket.status, updatedAt: ticket.updatedAt }, targetUsernames.length > 0 ? targetUsernames : null);
     } catch (_) {}
+
+    // Send 1-tap Support CSAT Micro-Survey + Bot Loyalty invitation when ticket closes
+    if (prevStatus !== 'CLOSED' && ticket.status === 'CLOSED' && ticket.chatId && (ticket.platform === 'telegram' || ticket.platform === 'bale')) {
+        try {
+            const closeMsg =
+                `✅ *درخواست پشتیبانی #${ticket.id} بسته شد.*\n\n` +
+                `لطفاً با یک لمس میزان رضایت خود از رسیدگی به این درخواست را ثبت کنید تا *+${customerMarketing.LOYALTY_POINTS.TICKET_MICRO_CSAT} امتیاز باشگاه مشتریان* دریافت نمایید:`;
+            const replyMarkup = {
+                inline_keyboard: [
+                    [
+                        { text: '۱ 😡', callback_data: `GTSRV_${ticket.id}_1` },
+                        { text: '۲ 👎', callback_data: `GTSRV_${ticket.id}_2` },
+                        { text: '۳ 😐', callback_data: `GTSRV_${ticket.id}_3` },
+                        { text: '۴ 👍', callback_data: `GTSRV_${ticket.id}_4` },
+                        { text: '۵ 🌟', callback_data: `GTSRV_${ticket.id}_5` }
+                    ],
+                    [{ text: '🏆 امتیاز باشگاه و فاکتورهای من', callback_data: 'GUEST_LOYALTY' }]
+                ]
+            };
+            if (ticket.platform === 'telegram') {
+                const tg = await safeImport('./backend/telegram.js');
+                if (tg?.sendBotMessage) await tg.sendBotMessage(ticket.chatId, closeMsg, { reply_markup: replyMarkup });
+            } else if (ticket.platform === 'bale') {
+                const baleMod = await safeImport('./backend/bale.js');
+                if (baleMod?.sendBotMessage) await baleMod.sendBotMessage(ticket.chatId, closeMsg, { reply_markup: replyMarkup });
+            }
+        } catch (err) {
+            console.warn('[Tickets Close CSAT] Warning:', err?.message);
+        }
+    }
+
     res.json(ticket);
 });
 
@@ -18598,30 +18642,40 @@ async function executeReportJob(job) {
                 console.error("Error generating/sending daily exit report:", exitErr);
             }
         } else if (job.scheduleType === 'daily_comp_1900' || job.reportType === 'sales_comparison') {
-            const sendFn = async (chatId, text, opts) => {
-                if (job.botPlatforms?.includes('telegram') && teleGroup) {
-                    try { await telegram.sendBotMessage(teleGroup, text, opts); } catch(e){ console.error("TG Send err:", e.message); }
-                }
-                if (job.botPlatforms?.includes('bale') && baleGroup) {
-                    try { await bale.sendBotMessage(baleGroup, text, opts); } catch(e){ console.error("Bale Send err:", e.message); }
-                }
-                if (job.botPlatforms?.includes('whatsapp') && waGroup) {
-                    try { await whatsapp.sendMessage(waGroup, text); } catch(e){ console.error("WA Send err:", e.message); }
+            const dispatchTargets = customTargets.length > 0
+                ? customTargets
+                : collectBotTargets(db, {
+                    category: 'sales',
+                    platforms: job.botPlatforms && job.botPlatforms.length > 0 ? job.botPlatforms : ['telegram', 'bale', 'whatsapp']
+                });
+
+            const sendFn = async (_chatId, text, opts) => {
+                for (const tgt of dispatchTargets) {
+                    try {
+                        if (tgt.platform === 'telegram' && telegram) await telegram.sendBotMessage(tgt.id, text, opts);
+                        else if (tgt.platform === 'bale' && bale) await bale.sendBotMessage(tgt.id, text, opts);
+                        else if (tgt.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) await whatsapp.sendMessage(tgt.id, text);
+                    } catch (e) {
+                        console.error(`Compare Msg Send err (${tgt.platform} / ${tgt.id}):`, e.message);
+                    }
                 }
             };
 
-            const sendDocFn = async (chatId, buffer, filename, caption) => {
-                if (job.botPlatforms?.includes('telegram') && teleGroup) {
-                    try { await telegram.sendBotDocument(teleGroup, buffer, filename, caption); } catch(e){ console.error("TG Send Doc err:", e.message); }
-                }
-                if (job.botPlatforms?.includes('bale') && baleGroup) {
-                    try { await bale.sendBotDocument(baleGroup, buffer, filename, caption); } catch(e){ console.error("Bale Send Doc err:", e.message); }
-                }
-                if (job.botPlatforms?.includes('whatsapp') && waGroup) {
+            const sendDocFn = async (_chatId, buffer, filename, caption) => {
+                const safeBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer);
+                for (const tgt of dispatchTargets) {
                     try {
-                        const b64 = buffer.toString('base64');
-                        await whatsapp.sendMessage(waGroup, caption || '', { data: b64, mimeType: 'application/pdf', filename: filename });
-                    } catch(e){ console.error("WA Send Doc err:", e.message); }
+                        if (tgt.platform === 'telegram' && telegram) {
+                            await telegram.sendBotDocument(tgt.id, safeBuf, filename, caption);
+                        } else if (tgt.platform === 'bale' && bale) {
+                            await bale.sendBotDocument(tgt.id, safeBuf, filename, caption);
+                        } else if (tgt.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
+                            const b64 = safeBuf.toString('base64');
+                            await whatsapp.sendMessage(tgt.id, caption || '', { data: b64, mimeType: 'application/pdf', filename: filename });
+                        }
+                    } catch (e) {
+                        console.error(`Compare Doc Send err (${tgt.platform} / ${tgt.id}):`, e.message);
+                    }
                 }
             };
 
@@ -18630,7 +18684,7 @@ async function executeReportJob(job) {
 
             await generateAndSendComparisonPDF(
                 db, 
-                teleGroup || baleGroup || waGroup || 'default', 
+                dispatchTargets[0]?.id || 'default', 
                 sendFn, 
                 sendDocFn, 
                 compRanges.dateFromA, 
@@ -19057,6 +19111,7 @@ app.get('/api/public/survey/:id', (req, res) => {
     try {
         const db = getDb();
         const { id } = req.params;
+        const inviteToken = String(req.query.t || req.query.token || '').trim();
         const cleanId = String(id || '').trim();
         if (!cleanId) {
             return res.status(400).json({ error: 'شماره حواله وارد نشده است' });
@@ -19070,15 +19125,27 @@ app.get('/api/public/survey/:id', (req, res) => {
         );
 
         const settings = db.settings || {};
+        const permitNo = found ? String(found.permitNumber || found.id) : cleanId;
+        const deepLinks = customerMarketing.buildBotSurveyDeepLinks(settings, permitNo, inviteToken);
         const botLinks = {
-            telegramUrl: settings.telegramBotUsername ? `https://t.me/${settings.telegramBotUsername.replace(/^@/, '')}` : 'https://t.me/LepanBaftBot',
-            baleUrl: settings.baleBotUsername ? `https://ble.ir/${settings.baleBotUsername.replace(/^@/, '')}` : 'https://ble.ir/lepanbaft_bot',
+            telegramUrl: deepLinks.telegramUrl || 'https://t.me/LepanBaftBot',
+            baleUrl: deepLinks.baleUrl || 'https://ble.ir/lepanbaft_bot',
+            telegramLoyaltyUrl: deepLinks.telegramLoyaltyUrl || '',
+            baleLoyaltyUrl: deepLinks.baleLoyaltyUrl || '',
             whatsappUrl: settings.whatsappChannelUrl || ''
         };
 
         if (!found) {
-            return res.status(404).json({ error: `محموله یا مجوز خروج با شماره #${cleanId} یافت نشد.`, botLinks });
+            return res.status(404).json({
+                error: `محموله یا مجوز خروج با شماره #${cleanId} یافت نشد.`,
+                botLinks,
+                taxonomy: customerMarketing.SURVEY_TAXONOMY,
+                loyaltyPreviewPoints: customerMarketing.LOYALTY_POINTS.SURVEY_COMPLETE
+            });
         }
+
+        customerMarketing.markSurveyInviteOpened(db, { permitNumber: permitNo, inviteToken });
+        saveDb(db);
 
         const itemsToCalc = (found.items && found.items.length > 0)
             ? found.items
@@ -19087,14 +19154,24 @@ app.get('/api/public/survey/:id', (req, res) => {
         const totalCartons = itemsToCalc.reduce((s, i) => s + (Number(i.deliveredCartonCount ?? i.cartonCount) || 0), 0);
         const totalWeight = Number((itemsToCalc.reduce((s, i) => s + (Number(i.deliveredWeight ?? i.weight) || 0), 0)).toFixed(3));
 
+        const buyerName = found.recipientName || found.customerName || '';
+        const alreadyCompleted = (db.customerFeedbacks || []).some(fb =>
+            String(fb.permitNumber) === permitNo &&
+            (!buyerName || customerMarketing.normalizeExactName(fb.customerName) === customerMarketing.normalizeExactName(buyerName))
+        );
+        const recentProfile = customerMarketing.hasRecentMarketingProfile(db, {
+            accountCode: found.sayanTafsiliCode || found.sayanPersonCode,
+            name: buyerName
+        });
+
         return res.json({
             success: true,
             data: {
-                permitNumber: String(found.permitNumber || found.id),
+                permitNumber: permitNo,
                 company: found.company || 'شرکت لپان بافت',
                 date: utils.toShamsiFull(found.date).split(' ')[0] || found.date,
                 exitTime: found.exitTime || '',
-                recipientName: found.recipientName || found.customerName || '',
+                recipientName: buyerName,
                 driverName: found.driverName || '',
                 driverPhone: found.driverPhone || '',
                 plateNumber: found.plateNumber || '',
@@ -19103,7 +19180,13 @@ app.get('/api/public/survey/:id', (req, res) => {
                 items: itemsToCalc,
                 totalWeight,
                 totalCartons,
-                botLinks
+                botLinks,
+                alreadyCompleted,
+                skipDiscoveryQuestions: Boolean(recentProfile),
+                recentDiscoveryChannel: recentProfile?.discoveryChannel || '',
+                recentBuyingDriver: recentProfile?.topBuyingDriver || '',
+                loyaltyPreviewPoints: customerMarketing.LOYALTY_POINTS.SURVEY_COMPLETE,
+                taxonomy: customerMarketing.SURVEY_TAXONOMY
             }
         });
     } catch (err) {
@@ -19112,48 +19195,39 @@ app.get('/api/public/survey/:id', (req, res) => {
     }
 });
 
-app.post('/api/public/survey/submit', (req, res) => {
+app.post('/api/public/survey/submit', async (req, res) => {
     try {
         const db = getDb();
-        const {
-            permitNumber,
-            customerName,
-            customerPhone,
-            qualityRating,
-            deliveryRating,
-            courtesyRating,
-            supportRating,
-            overallRating,
-            whyBuyFromUs,
-            wouldRecommend,
-            positivePoints,
-            comment
-        } = req.body;
+        const body = req.body || {};
+        const result = await customerMarketing.recordMarketingSurveySubmission(
+            db,
+            {
+                ...body,
+                source: body.source || 'web_portal',
+                platform: body.platform || 'web'
+            },
+            {
+                onAutoTicketCreated: async (ticket, feedback) => {
+                    await notifyAutoRecoveryTicketAlert(db, ticket, feedback);
+                }
+            }
+        );
 
-        if (!db.customerFeedbacks) db.customerFeedbacks = [];
+        const botDeepLinks = customerMarketing.buildBotSurveyDeepLinks(
+            db.settings || {},
+            result.feedback.permitNumber,
+            result.feedback.inviteToken
+        );
 
-        const feedback = {
-            id: 'fb_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7),
-            permitNumber: String(permitNumber || 'نامشخص'),
-            customerName: String(customerName || 'مشتری محترم'),
-            customerPhone: String(customerPhone || ''),
-            qualityRating: Number(qualityRating) || 5,
-            deliveryRating: Number(deliveryRating) || 5,
-            courtesyRating: Number(courtesyRating) || 5,
-            supportRating: Number(supportRating) || 5,
-            overallRating: Number(overallRating) || 5,
-            whyBuyFromUs: String(whyBuyFromUs || ''),
-            wouldRecommend: String(wouldRecommend || ''),
-            positivePoints: Array.isArray(positivePoints) ? positivePoints : [],
-            comment: String(comment || '').trim(),
-            submittedAt: new Date().toISOString()
-        };
-
-        db.customerFeedbacks.unshift(feedback);
-        saveDb(db);
-
-        console.log(`[Customer Survey] New detailed feedback submitted for Permit #${feedback.permitNumber} by ${feedback.customerName}`);
-        return res.json({ success: true, message: 'نظرسنجی شما با موفقیت ثبت شد.' });
+        console.log(`[Customer Survey] Recorded standardized feedback #${result.feedback.id} (NPS=${result.feedback.npsScore}) for Permit #${result.feedback.permitNumber}`);
+        return res.json({
+            success: true,
+            message: 'نظرسنجی شما با موفقیت ثبت و امتیاز باشگاه مشتریان واریز شد.',
+            feedback: result.feedback,
+            loyalty: result.loyalty,
+            autoTicketId: result.autoTicket?.id || null,
+            botDeepLinks
+        });
     } catch (err) {
         console.error("Public survey submit error:", err);
         return res.status(500).json({ error: 'خطا در ثبت نظرسنجی' });
@@ -19167,6 +19241,198 @@ app.get('/api/customer-feedbacks', (req, res) => {
         res.json(db.customerFeedbacks || []);
     } catch (err) {
         res.status(500).json({ error: 'خطا در دریافت نظرسنجی‌ها' });
+    }
+});
+
+// --- CRM DIGITAL MARKETING ANALYTICS, LOYALTY CLUB & CAMPAIGN ENDPOINTS ---
+app.get('/api/crm/marketing-analytics', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت کاربر برای مشاهده آمار بازاریابی الزامی است.' });
+        }
+
+        const analytics = customerMarketing.computeDigitalMarketingAnalytics(db, {
+            fromDate: req.query.fromDate,
+            toDate: req.query.toDate,
+            channel: req.query.channel,
+            product: req.query.product,
+            source: req.query.source
+        });
+        return res.json({ success: true, ...analytics });
+    } catch (err) {
+        console.error('GET /api/crm/marketing-analytics error:', err);
+        return res.status(500).json({ error: 'خطا در محاسبه آمار بازاریابی دیجیتال' });
+    }
+});
+
+app.get('/api/crm/customer-360/:key', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+        }
+
+        const key = decodeURIComponent(String(req.params.key || '')).trim();
+        const analytics = customerMarketing.computeDigitalMarketingAnalytics(db);
+        const profile = analytics.customer360.find(c => c.customerKey === key);
+        if (!profile) {
+            return res.status(404).json({ error: 'پروفایل مشتری یافت نشد.' });
+        }
+
+        const feedbacks = (db.customerFeedbacks || []).filter(fb => fb.customerKey === key);
+        const ledger = (db.loyaltyLedger || []).filter(l => l.customerKey === key).slice(0, 50);
+        const tickets = (db.tickets || []).filter(t => {
+            const id = customerMarketing.resolveCustomerIdentity(db, {
+                phone: t.customerMobile,
+                chatId: t.chatId,
+                platform: t.platform,
+                name: t.customerName
+            });
+            return id.customerKey === key;
+        });
+        const permits = (db.exitPermits || []).filter(p => {
+            const dests = Array.isArray(p.destinations) && p.destinations.length > 0 ? p.destinations : [{ recipientName: p.recipientName }];
+            return dests.some(d => {
+                const id = customerMarketing.resolveCustomerIdentity(db, {
+                    accountCode: d.sayanTafsiliCode || d.sayanPersonCode || p.sayanTafsiliCode || p.sayanPersonCode,
+                    phone: d.phone,
+                    name: d.recipientName
+                });
+                return id.customerKey === key;
+            });
+        }).slice(0, 30);
+
+        return res.json({ success: true, profile, feedbacks, ledger, tickets, permits });
+    } catch (err) {
+        console.error('GET /api/crm/customer-360 error:', err);
+        return res.status(500).json({ error: 'خطا در دریافت پروفایل ۳۶۰ مشتری' });
+    }
+});
+
+app.post('/api/crm/loyalty/adjust', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+        }
+
+        const { customerKey, customerName, customerPhone, accountCode, points, note, eventType } = req.body || {};
+        const delta = Number(points);
+        if (!customerKey || !Number.isFinite(delta) || delta === 0) {
+            return res.status(400).json({ error: 'شناسه مشتری و مقدار امتیاز معتبر الزامی است.' });
+        }
+
+        const result = customerMarketing.awardLoyaltyPoints(db, {
+            customerKey: String(customerKey),
+            customerName: String(customerName || ''),
+            customerPhone: String(customerPhone || ''),
+            accountCode: String(accountCode || ''),
+            eventType: eventType === 'REWARD_REDEEM' ? 'REWARD_REDEEM' : 'MANUAL_ADJUST',
+            points: Math.round(delta),
+            referenceId: `manual_${actor.username}_${Date.now()}`,
+            note: String(note || `تعدیل توسط ${actor.fullName || actor.username}`)
+        });
+        saveDb(db);
+        return res.json({ success: true, loyalty: result });
+    } catch (err) {
+        console.error('POST /api/crm/loyalty/adjust error:', err);
+        return res.status(500).json({ error: 'خطا در ثبت امتیاز باشگاه' });
+    }
+});
+
+app.post('/api/crm/campaigns/send', async (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+        }
+
+        const { title, segment = 'promoters', platform = 'all', message, productFilter = '' } = req.body || {};
+        const cleanMsg = String(message || '').trim();
+        if (!cleanMsg) {
+            return res.status(400).json({ error: 'متن پیام کمپین الزامی است.' });
+        }
+
+        const analytics = customerMarketing.computeDigitalMarketingAnalytics(db);
+        const candidates = analytics.customer360.filter(c => {
+            if (segment === 'promoters') return c.latestNpsCategory === 'promoter' || c.segment === 'مروج وفادار';
+            if (segment === 'detractors') return c.latestNpsCategory === 'detractor' || c.segment === 'در معرض ریزش / ناراضی';
+            if (segment === 'high_volume') return c.monthlyVolumeBracket === '۵ تا ۲۰ تن در ماه' || c.monthlyVolumeBracket === 'بالای ۲۰ تن در ماه';
+            if (segment === 'product_interest') {
+                return productFilter ? c.interestedProducts.includes(productFilter) : c.interestedProducts.length > 0;
+            }
+            if (segment === 'all_bot') return c.telegramConnected || c.baleConnected;
+            return true;
+        });
+
+        const settings = db.settings || {};
+        const deepLinks = customerMarketing.buildBotSurveyDeepLinks(settings, '');
+        let sentCount = 0;
+
+        for (const cust of candidates) {
+            const personalized = cleanMsg
+                .replace(/\{name\}/g, cust.name || 'مشتری گرامی')
+                .replace(/\{points\}/g, String(cust.loyaltyPoints || 0))
+                .replace(/\{tier\}/g, cust.loyaltyTier || 'برنزی')
+                .replace(/\{botLink\}/g, deepLinks.telegramLoyaltyUrl || deepLinks.baleLoyaltyUrl || '');
+
+            let delivered = false;
+            if ((platform === 'all' || platform === 'telegram') && cust.telegramConnected && cust.telegramId && settings.telegramBotToken) {
+                try {
+                    await telegram.sendBotMessage(cust.telegramId, personalized, {
+                        reply_markup: {
+                            inline_keyboard: [
+                                [{ text: '🏆 باشگاه مشتریان و امتیازات من', callback_data: 'GUEST_LOYALTY' }],
+                                [{ text: '🧾 فاکتورهای PDF و مانده حساب', callback_data: 'GUEST_MY_INVOICES' }]
+                            ]
+                        }
+                    });
+                    delivered = true;
+                } catch {}
+            }
+            if ((platform === 'all' || platform === 'bale') && cust.baleConnected && cust.baleId && settings.baleBotToken) {
+                try {
+                    await bale.sendBotMessage(cust.baleId, personalized, {
+                        reply_markup: {
+                            inline_keyboard: [
+                                [{ text: '🏆 باشگاه مشتریان و امتیازات من', callback_data: 'GUEST_LOYALTY' }],
+                                [{ text: '🧾 فاکتورهای PDF و مانده حساب', callback_data: 'GUEST_MY_INVOICES' }]
+                            ]
+                        }
+                    });
+                    delivered = true;
+                } catch {}
+            }
+            if (delivered) sentCount++;
+        }
+
+        if (!Array.isArray(db.marketingCampaigns)) db.marketingCampaigns = [];
+        const record = {
+            id: `cmp_${Date.now()}`,
+            title: String(title || 'کمپین هدفمند باشگاه مشتریان').trim(),
+            segment,
+            platform,
+            message: cleanMsg,
+            recipientCount: candidates.length,
+            sentCount,
+            createdBy: actor.fullName || actor.username,
+            createdAt: Date.now()
+        };
+        db.marketingCampaigns.unshift(record);
+        if (db.marketingCampaigns.length > 200) db.marketingCampaigns = db.marketingCampaigns.slice(0, 200);
+        saveDb(db);
+
+        return res.json({ success: true, campaign: record, sentCount, recipientCount: candidates.length });
+    } catch (err) {
+        console.error('POST /api/crm/campaigns/send error:', err);
+        return res.status(500).json({ error: 'خطا در ارسال کمپین هدفمند' });
     }
 });
 

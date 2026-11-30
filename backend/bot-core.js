@@ -16,6 +16,18 @@ import {
     generateSalesInvoicePdfBuffer,
     matchCustomerCode
 } from './sayan-sales-invoice-service.js';
+import {
+    LOYALTY_TIERS,
+    LOYALTY_POINTS,
+    SURVEY_TAXONOMY,
+    buildBotSurveyDeepLinks,
+    createOrGetSurveyInvite,
+    markSurveyInviteOpened,
+    awardLoyaltyPoints,
+    getCustomerLoyaltySummary,
+    hasRecentMarketingProfile,
+    recordMarketingSurveySubmission
+} from './customer-marketing-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -167,6 +179,215 @@ const notifyTicketOrSalesManagers = async (db, { title, body, url, type = 'ticke
         console.error('[BotCore] notifyTicketOrSalesManagers error:', e);
         return null;
     }
+};
+
+export const notifyAutoRecoveryTicketAlert = async (db, ticket, feedback = null) => {
+    if (!db || !ticket) return;
+    try {
+        await notifyTicketOrSalesManagers(db, {
+            title: `🚨 تیکت بازیابی خودکار #${ticket.id} (NPS: ${ticket.npsScore ?? '-'})`,
+            body: `${ticket.customerName || 'مشتری'} — حواله #${ticket.permitNumber || '-'} | نیازمند پیگیری فوری`,
+            url: `/tickets?ticketId=${encodeURIComponent(ticket.id)}`,
+            type: 'ticket_new',
+            tag: `ticket_recovery:${ticket.id}`,
+            metadata: { ticketId: ticket.id, priority: 'URGENT', source: 'survey_auto_recovery', createdAt: ticket.createdAt }
+        });
+
+        const settings = db.settings || {};
+        if (Array.isArray(settings.salesNotificationUsers) && settings.salesNotificationUsers.length > 0) {
+            const alertText =
+                `🚨 *هشدار فوری نارضایتی مشتری — تیکت خودکار #${ticket.id}*\n\n` +
+                `👤 *مشتری:* ${ticket.customerName || 'مشتری'}\n` +
+                (ticket.customerMobile ? `📱 *تماس:* ${ticket.customerMobile}\n` : '') +
+                `🚚 *حواله:* #${ticket.permitNumber || '-'}\n` +
+                `📉 *شاخص NPS:* ${ticket.npsScore ?? '-'}/10 | *میانگین CSAT:* ${ticket.csatAvg ?? '-'}/5\n` +
+                (feedback?.comment ? `💬 *دیدگاه:* «${feedback.comment}»\n` : '') +
+                `\n💡 جهت پاسخ مستقیم به مشتری از بخش «تیکت‌های مشتریان» در نرم‌افزار اقدام فرمایید.`;
+
+            const baleModule = await import('./bale.js').catch(() => null);
+            const tgModule = await import('./telegram.js').catch(() => null);
+
+            for (const item of settings.salesNotificationUsers) {
+                const username = typeof item === 'string' ? item : item.username;
+                const platforms = typeof item === 'string' ? ['telegram', 'bale'] : (item.platforms || ['telegram', 'bale']);
+                const targetUser = (db.users || []).find(u => u.username && String(u.username).toLowerCase() === String(username || '').toLowerCase());
+                if (targetUser) {
+                    if (platforms.includes('telegram') && targetUser.telegramChatId && tgModule?.sendBotMessage) {
+                        tgModule.sendBotMessage(targetUser.telegramChatId, alertText).catch(() => {});
+                    }
+                    if (platforms.includes('bale') && targetUser.baleChatId && baleModule?.sendBotMessage) {
+                        baleModule.sendBotMessage(targetUser.baleChatId, alertText).catch(() => {});
+                    }
+                } else if (!isNaN(Number(username))) {
+                    if (platforms.includes('telegram') && tgModule?.sendBotMessage) tgModule.sendBotMessage(username, alertText).catch(() => {});
+                    if (platforms.includes('bale') && baleModule?.sendBotMessage) baleModule.sendBotMessage(username, alertText).catch(() => {});
+                }
+            }
+        }
+    } catch (e) {
+        console.warn('[BotCore] notifyAutoRecoveryTicketAlert warning:', e?.message);
+    }
+};
+
+const renderLoyaltyClubTextAndKeyboard = (db, platform, chatId, userId) => {
+    const summary = getCustomerLoyaltySummary(db, { chatId: userId || chatId, platform });
+    const settings = db.settings || {};
+    const links = buildBotSurveyDeepLinks(settings, '');
+    const historyLines = (summary.recentHistory || []).slice(0, 5).map(h => {
+        const sign = h.points >= 0 ? `+${h.points}` : `${h.points}`;
+        return `▫️ ${sign} امتیاز — ${h.note || h.eventType}`;
+    });
+
+    const msg =
+        `🏆 *باشگاه مشتریان و مزایای ویژه شما*\n\n` +
+        `👤 *نام:* ${summary.identity.name}\n` +
+        `🎖️ *سطح فعلی:* *${summary.loyaltyTier}* (${summary.totalPoints.toLocaleString('fa-IR')} امتیاز)\n` +
+        `✨ *مزیت سطح شما:* ${summary.perks}\n` +
+        (summary.nextTier
+            ? `📈 *فاصله تا سطح ${summary.nextTier}:* ${summary.pointsToNext.toLocaleString('fa-IR')} امتیاز دیگر\n`
+            : `👑 *شما در بالاترین سطح باشگاه (الماس) قرار دارید!*\n`) +
+        `\n💡 *راه‌های کسب امتیاز:*\n` +
+        `• ورود به بات: +${LOYALTY_POINTS.BOT_JOIN} امتیاز\n` +
+        `• تکمیل نظرسنجی هر حواله: +${LOYALTY_POINTS.SURVEY_COMPLETE} امتیاز\n` +
+        `• معرفی خریدار جدید: +${LOYALTY_POINTS.REFERRAL_BONUS} امتیاز\n` +
+        (historyLines.length > 0 ? `\n📜 *آخرین تراکنش‌های امتیاز:*\n${historyLines.join('\n')}` : '');
+
+    const inline_keyboard = [
+        [{ text: '🧾 فاکتورهای فروش من (PDF)', callback_data: 'GUEST_MY_INVOICES' }, { text: '💰 مانده حساب من', callback_data: 'GUEST_BALANCE_REQUEST' }],
+        [{ text: '⭐ ثبت نظرسنجی جدید (+۵۰ امتیاز)', callback_data: 'GUEST_SURVEY_PICK' }],
+        [{ text: '🎁 لینک دعوت همکار (+۱۰۰ امتیاز)', callback_data: 'GUEST_REFERRAL' }],
+        [{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]
+    ];
+
+    return { msg, inline_keyboard, links };
+};
+
+const startInBotMarketingSurvey = async (platform, chatId, userId, permitNumber, sendFn, db, rawMsg = null) => {
+    const cleanPermit = String(permitNumber || 'عمومی').trim();
+    const sub = ensureBotSubscriber(db, platform, userId || chatId, rawMsg);
+
+    const welcomeRes = awardLoyaltyPoints(db, {
+        chatId: userId || chatId,
+        platform,
+        customerName: sub?.fullName || sub?.messengerName,
+        customerPhone: sub?.mobile,
+        eventType: 'BOT_JOIN',
+        points: LOYALTY_POINTS.BOT_JOIN,
+        referenceId: `join_chat_${platform}_${userId || chatId}`,
+        note: 'امتیاز خوش‌آمدگویی عضویت در بات'
+    });
+
+    if (cleanPermit && cleanPermit !== 'عمومی') {
+        markSurveyInviteOpened(db, { permitNumber: cleanPermit, chatId: userId || chatId, platform });
+    }
+    saveDb(db);
+
+    const permit = (db.exitPermits || []).find(p =>
+        String(p.permitNumber || '') === cleanPermit || String(p.id || '') === cleanPermit
+    );
+
+    const recentProfile = hasRecentMarketingProfile(db, {
+        chatId: userId || chatId,
+        platform,
+        phone: sub?.mobile,
+        name: sub?.fullName || permit?.recipientName
+    });
+
+    if (!sessions[chatId]) sessions[chatId] = { state: 'IDLE', data: {} };
+    const session = sessions[chatId];
+    session.state = 'GUEST_SURVEY_ACTIVE';
+    session.data.survey = {
+        permitNumber: cleanPermit,
+        customerName: sub?.fullName || permit?.recipientName || sub?.messengerName || 'مشتری محترم',
+        customerPhone: sub?.mobile || '',
+        accountCode: permit?.sayanTafsiliCode || permit?.sayanPersonCode || '',
+        skipDiscovery: Boolean(recentProfile),
+        discoveryChannel: recentProfile?.discoveryChannel || '',
+        topBuyingDriver: recentProfile?.topBuyingDriver || ''
+    };
+
+    const permitLine = permit
+        ? `🚚 *حواله #${permit.permitNumber}* (${permit.company || 'لپان بافت'})\n📦 کالا: ${permit.goodsName || 'محصولات کارخانه'}\n\n`
+        : (cleanPermit !== 'عمومی' ? `🚚 *حواله #${cleanPermit}*\n\n` : '');
+
+    const welcomeBonusLine = welcomeRes.awarded > 0
+        ? `🎉 *+${welcomeRes.awarded} امتیاز خوش‌آمدگویی به حساب باشگاه شما اضافه شد!*\n`
+        : '';
+
+    const text =
+        `${welcomeBonusLine}${permitLine}` +
+        `⭐ *نظرسنجی استاندارد تجربه خرید (۶۰ ثانیه — +${LOYALTY_POINTS.SURVEY_COMPLETE} امتیاز باشگاه)*\n\n` +
+        `*سوال ۱ از ۶ — رضایت از کیفیت محصول و بسته‌بندی محموله؟*`;
+
+    return sendFn(chatId, text, {
+        reply_markup: {
+            inline_keyboard: [
+                [
+                    { text: '۱ 😡', callback_data: 'GSRV_Q_1' },
+                    { text: '۲ 👎', callback_data: 'GSRV_Q_2' },
+                    { text: '۳ 😐', callback_data: 'GSRV_Q_3' },
+                    { text: '۴ 👍', callback_data: 'GSRV_Q_4' },
+                    { text: '۵ 🌟', callback_data: 'GSRV_Q_5' }
+                ],
+                [{ text: '🧾 فاکتور و مانده حساب من', callback_data: 'GUEST_MY_INVOICES' }],
+                [{ text: '🔙 منوی اصلی', callback_data: 'GUEST_MAIN' }]
+            ]
+        }
+    });
+};
+
+const finalizeInBotMarketingSurvey = async (platform, chatId, userId, commentText, sendFn, db) => {
+    if (!sessions[chatId]) sessions[chatId] = { state: 'IDLE', data: {} };
+    const session = sessions[chatId];
+    const surveyData = session.data?.survey || {};
+    const sub = ensureBotSubscriber(db, platform, userId || chatId);
+
+    const result = await recordMarketingSurveySubmission(
+        db,
+        {
+            ...surveyData,
+            customerName: surveyData.customerName || sub?.fullName || sub?.messengerName || 'مشتری محترم',
+            customerPhone: surveyData.customerPhone || sub?.mobile || '',
+            chatId: String(userId || chatId),
+            platform,
+            source: platform === 'telegram' ? 'telegram_bot' : 'bale_bot',
+            comment: commentText || ''
+        },
+        {
+            onAutoTicketCreated: async (ticket, feedback) => {
+                await notifyAutoRecoveryTicketAlert(db, ticket, feedback);
+            }
+        }
+    );
+
+    session.state = 'IDLE';
+    delete session.data.survey;
+
+    const loyalty = result.loyalty;
+    const bonusTxt = loyalty.awarded > 0
+        ? `🎁 *+${loyalty.awarded} امتیاز باشگاه مشتریان* به حساب شما واریز شد!`
+        : `✅ امتیاز نظرسنجی این حواله قبلاً در حساب شما ثبت شده است.`;
+
+    const recoveryNote = result.autoTicket
+        ? `\n\n🛡️ *پیگیری ویژه رضایت شما:* همکاران ارشد فروش بلافاصله با شماره تیکت *#${result.autoTicket.id}* موضوع را پیگیری و با شما تماس می‌گیرند.`
+        : '';
+
+    const replyBtns = [
+        [{ text: '🧾 دریافت فاکتور فروش من (PDF)', callback_data: 'GUEST_MY_INVOICES' }],
+        [{ text: '💰 استعلام مانده حساب آنلاین', callback_data: 'GUEST_BALANCE_REQUEST' }],
+        [{ text: `🏆 باشگاه مشتریان (${loyalty.totalPoints} امتیاز | سطح ${loyalty.tier})`, callback_data: 'GUEST_LOYALTY' }]
+    ];
+
+    if (!sub?.mobile) {
+        replyBtns.push([{ text: '📱 ثبت شماره موبایل جهت اتصال دائمی فاکتورها', callback_data: 'GUEST_START_REG' }]);
+    }
+    replyBtns.push([{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]);
+
+    return sendFn(
+        chatId,
+        `✅ *با سپاس فراوان! دیدگاه شما ثبت شد.*\n\n${bonusTxt}\n🎖️ *مجموع امتیاز فعلی:* *${loyalty.totalPoints.toLocaleString('fa-IR')} امتیاز* (سطح *${loyalty.tier}*)${recoveryNote}\n\nاکنون می‌توانید با دکمه‌های زیر مستقیماً فاکتور PDF و مانده حساب خود را دریافت کنید:`,
+        { reply_markup: { inline_keyboard: replyBtns } }
+    );
 };
 
 const getRolePermissions = (userRole, settings, userObject) => {
@@ -610,10 +831,14 @@ export const normalizeToYmdStrings = (dateFromInput, dateToInput) => {
         if (str.includes('/') || str.includes('.') || str.match(/^\d{4}-\d{2}-\d{2}$/)) {
             if (str.startsWith('13') || str.startsWith('14')) {
                 const parts = str.split(/[\/\.\-]/).map(p => parseInt(p, 10));
-                if (parts.length === 3) {
-                    const g = jalaali.toGregorian(parts[0], parts[1], parts[2]);
+                if (parts.length === 3 && !isNaN(parts[0]) && !isNaN(parts[1]) && !isNaN(parts[2])) {
+                    const jy = parts[0];
+                    const jm = Math.min(Math.max(parts[1], 1), 12);
+                    const maxDay = jalaali.jalaaliMonthLength ? jalaali.jalaaliMonthLength(jy, jm) : (jm <= 6 ? 31 : (jm <= 11 ? 30 : (jalaali.isLeapJalaaliYear?.(jy) ? 30 : 29)));
+                    const jd = Math.min(Math.max(parts[2], 1), maxDay);
+                    const g = jalaali.toGregorian(jy, jm, jd);
                     const gregStr = `${g.gy}-${String(g.gm).padStart(2, '0')}-${String(g.gd).padStart(2, '0')}`;
-                    const shamsiStr = `${parts[0]}/${String(parts[1]).padStart(2, '0')}/${String(parts[2]).padStart(2, '0')}`;
+                    const shamsiStr = `${jy}/${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`;
                     return { greg: gregStr, shamsi: shamsiStr };
                 }
             } else if (str.match(/^\d{4}-\d{2}-\d{2}$/)) {
@@ -715,7 +940,8 @@ export async function fetchProcessedSayanSalesData(db, dateFromInput, dateToInpu
     `;
 
     console.log(`[fetchProcessedSayanSalesData] Executing SQL:`, sql);
-    const rawSalesRows = await runSayanQuery(db, sql);
+    const rawResult = await runSayanQuery(db, sql);
+    const rawSalesRows = Array.isArray(rawResult) ? rawResult : [];
     console.log(`[fetchProcessedSayanSalesData] SQL execution returned ${rawSalesRows.length} rows.`);
     const productRows = rawSalesRows.filter(isActualProduct);
     console.log(`[fetchProcessedSayanSalesData] After isActualProduct filtering: ${productRows.length} rows.`);
@@ -1075,6 +1301,16 @@ export const generateAndSendComparisonPDF = async (db, chatId, sendFn, sendDocFn
         let totalWgtA = 0, totalAmtA = 0;
         let totalWgtB = 0, totalAmtB = 0;
 
+        const formatBotComparePct = (valA, valB) => {
+            if (valB !== 0) {
+                const pct = ((valA - valB) / Math.abs(valB)) * 100;
+                return `${pct > 0 ? '+' : ''}${pct.toFixed(1)}%`;
+            }
+            if (valA > 0) return '+100.0%';
+            if (valA < 0) return '-100.0%';
+            return '0.0%';
+        };
+
         let compareBreakdown = '';
         for (const catName of allCatNames) {
             const rowA = mapA.get(catName) || { salesQty: 0, salesAmt: 0, returnQty: 0, returnAmt: 0 };
@@ -1093,17 +1329,9 @@ export const generateAndSendComparisonPDF = async (db, chatId, sendFn, sendDocFn
             totalWgtB += wgtB;
             totalAmtB += amtB;
 
-            const diffQty = wgtA - wgtB;
-            const qtyPct = wgtB > 0 ? ((diffQty / wgtB) * 100).toFixed(1) : (wgtA > 0 ? '+100' : '0');
-            const qtyPctStr = Number(qtyPct) >= 0 ? `+${qtyPct}%` : `${qtyPct}%`;
-
-            const diffAmt = amtA - amtB;
-            const amtPct = amtB > 0 ? ((diffAmt / amtB) * 100).toFixed(1) : (amtA > 0 ? '+100' : '0');
-            const amtPctStr = Number(amtPct) >= 0 ? `+${amtPct}%` : `${amtPct}%`;
-
-            const diffFee = feeA - feeB;
-            const feePct = feeB > 0 ? ((diffFee / feeB) * 100).toFixed(1) : (feeA > 0 ? '+100' : '0');
-            const feePctStr = Number(feePct) >= 0 ? `+${feePct}%` : `${feePct}%`;
+            const qtyPctStr = formatBotComparePct(wgtA, wgtB);
+            const amtPctStr = formatBotComparePct(amtA, amtB);
+            const feePctStr = formatBotComparePct(feeA, feeB);
 
             tableRows.push([
                 (index++).toLocaleString('fa-IR'),
@@ -1124,20 +1352,16 @@ export const generateAndSendComparisonPDF = async (db, chatId, sendFn, sendDocFn
             }
         }
 
+        if (tableRows.length === 0) {
+            tableRows.push(['-', 'بدون تراکنش فروش در بازه‌های انتخابی', '۰ ک‌گ', '۰ ریال', '۰ ریال', '۰ ک‌گ', '۰ ریال', '۰ ریال', '0.0%', '0.0%', '0.0%']);
+        }
+
         const avgFeeA = totalWgtA > 0 ? (totalAmtA / totalWgtA) : 0;
         const avgFeeB = totalWgtB > 0 ? (totalAmtB / totalWgtB) : 0;
 
-        const totalDiffQty = totalWgtA - totalWgtB;
-        const totalQtyPct = totalWgtB > 0 ? ((totalDiffQty / totalWgtB) * 100).toFixed(1) : (totalWgtA > 0 ? '+100' : '0');
-        const totalQtyPctStr = Number(totalQtyPct) >= 0 ? `+${totalQtyPct}%` : `${totalQtyPct}%`;
-
-        const totalDiffAmt = totalAmtA - totalAmtB;
-        const totalAmtPct = totalAmtB > 0 ? ((totalDiffAmt / totalAmtB) * 100).toFixed(1) : (totalAmtA > 0 ? '+100' : '0');
-        const totalAmtPctStr = Number(totalAmtPct) >= 0 ? `+${totalAmtPct}%` : `${totalAmtPct}%`;
-
-        const totalDiffFee = avgFeeA - avgFeeB;
-        const totalFeePct = avgFeeB > 0 ? ((totalDiffFee / avgFeeB) * 100).toFixed(1) : (avgFeeA > 0 ? '+100' : '0');
-        const totalFeePctStr = Number(totalFeePct) >= 0 ? `+${totalFeePct}%` : `${totalFeePct}%`;
+        const totalQtyPctStr = formatBotComparePct(totalWgtA, totalWgtB);
+        const totalAmtPctStr = formatBotComparePct(totalAmtA, totalAmtB);
+        const totalFeePctStr = formatBotComparePct(avgFeeA, avgFeeB);
 
         tableRows.push([
             'جمع کل',
@@ -1157,6 +1381,10 @@ export const generateAndSendComparisonPDF = async (db, chatId, sendFn, sendDocFn
         const pdfBuffer = await Renderer.generateReportPDF(title, columns, tableRows, true);
         const filename = `Sayan_Sales_Comparison_${dateFromA}_VS_${dateFromB}.pdf`;
 
+        const zeroBNotice = totalAmtB === 0 && totalWgtB === 0
+            ? `\nℹ️ *توجه:* در دوره B هیچ تراکنش فروشی ثبت نشده (فروش صفر است).`
+            : '';
+
         const caption = `📊 *گزارش مدیریتی و تحلیلی مقایسه‌ای فروش (سایان ERP)*\n\n` +
             `🔹 **دوره A (${labelA}):**\n` +
             `   📦 وزن کل: ${totalWgtA.toLocaleString('fa-IR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })} کیلوگرم\n` +
@@ -1168,9 +1396,13 @@ export const generateAndSendComparisonPDF = async (db, chatId, sendFn, sendDocFn
             `   🏷 فی متوسط: ${Math.round(avgFeeB).toLocaleString('fa-IR')} ریال/ک‌گ\n\n` +
             `📈 **تغییرات وزن:** ${totalQtyPctStr}\n` +
             `💵 **تغییرات مبلغ:** ${totalAmtPctStr}\n` +
-            `📊 **تغییرات فی متوسط:** ${totalFeePctStr}${compareBreakdown ? `\n\n📋 *تفکیک عملکرد و فی میانگین اقلام:*\n${compareBreakdown}` : ''}`;
+            `📊 **تغییرات فی متوسط:** ${totalFeePctStr}${zeroBNotice}${compareBreakdown ? `\n\n📋 *تفکیک عملکرد و فی میانگین اقلام:*\n${compareBreakdown}` : ''}`;
 
-        await sendDocFn(chatId, pdfBuffer, filename, caption);
+        if (pdfBuffer) {
+            await sendDocFn(chatId, pdfBuffer, filename, caption);
+        } else {
+            await sendFn(chatId, `${caption}\n\n⚠️ فایل PDF به دلیل عدم دسترسی به موتور رندر پیوست نشد.`, { parse_mode: 'Markdown' });
+        }
     } catch (err) {
         console.error("Bot Comparative Sales Error:", err);
         sendFn(chatId, `❌ خطا در استعلام گزارش مقایسه‌ای سایان: ${err.message}`);
@@ -1695,7 +1927,7 @@ const formatProduct = (p) => {
 // --- MAIN HANDLERS ---
 
 // --- PHONE SEARCH & SEND ---
-export const sendBotMessageByPhone = async (phone, text, photoBase64 = null) => {
+export const sendBotMessageByPhone = async (phone, text, photoBase64 = null, extraOpts = {}) => {
     if (!phone) return false;
     const db = getDb();
     const cleanPhone = phone.toString().replace(/[^0-9]/g, '').slice(-10); // Last 10 digits
@@ -1730,8 +1962,8 @@ export const sendBotMessageByPhone = async (phone, text, photoBase64 = null) => 
 
         if (tgChatId && db.settings?.telegramBotToken) {
             try {
-                if (buffer && tgModule.sendBotPhoto) await tgModule.sendBotPhoto(tgChatId, buffer, text);
-                else if (tgModule.sendBotMessage) await tgModule.sendBotMessage(tgChatId, text);
+                if (buffer && tgModule.sendBotPhoto) await tgModule.sendBotPhoto(tgChatId, buffer, text, extraOpts);
+                else if (tgModule.sendBotMessage) await tgModule.sendBotMessage(tgChatId, text, extraOpts);
                 sent = true;
             } catch (tgErr) {
                 console.warn(`[BotCore] Failed sending TG by phone ${phone}:`, tgErr.message);
@@ -1740,8 +1972,8 @@ export const sendBotMessageByPhone = async (phone, text, photoBase64 = null) => 
 
         if (baleChatId && db.settings?.baleBotToken) {
             try {
-                if (buffer && baleModule.sendBotPhoto) await baleModule.sendBotPhoto(baleChatId, buffer, text);
-                else if (baleModule.sendBotMessage) await baleModule.sendBotMessage(baleChatId, text);
+                if (buffer && baleModule.sendBotPhoto) await baleModule.sendBotPhoto(baleChatId, buffer, text, extraOpts);
+                else if (baleModule.sendBotMessage) await baleModule.sendBotMessage(baleChatId, text, extraOpts);
                 sent = true;
             } catch (baleErr) {
                 console.warn(`[BotCore] Failed sending Bale by phone ${phone}:`, baleErr.message);
@@ -1976,6 +2208,49 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
             });
         }
 
+        // --- DEEP LINK PAYLOAD HANDLER (/start survey_<permit> | loyalty | ref_<chatId>) ---
+        const startPayloadMatch = String(text || '').trim().match(/^\/start(?:\s+([a-zA-Z0-9_-]+))?/i);
+        const startPayload = startPayloadMatch?.[1]?.trim() || '';
+
+        if (!isGroup && startPayload) {
+            if (startPayload.startsWith('ref_')) {
+                const referrerChatId = startPayload.replace('ref_', '').trim();
+                if (referrerChatId && referrerChatId !== String(chatId)) {
+                    const refSub = (db.botSubscribers || []).find(s => String(s.chatId) === referrerChatId || String(s.telegramChatId) === referrerChatId || String(s.baleChatId) === referrerChatId);
+                    awardLoyaltyPoints(db, {
+                        chatId: referrerChatId,
+                        platform,
+                        customerName: refSub?.fullName || refSub?.messengerName || 'معرف',
+                        customerPhone: refSub?.mobile || '',
+                        eventType: 'REFERRAL_BONUS',
+                        points: LOYALTY_POINTS.REFERRAL_BONUS,
+                        referenceId: `ref_${referrerChatId}_${platform}_${chatId}`,
+                        note: `معرفی همکار/خریدار جدید به بات (${chatId})`
+                    });
+                    saveDb(db);
+                }
+            }
+
+            if (startPayload.startsWith('survey_')) {
+                const permitNo = startPayload.replace('survey_', '').trim();
+                return startInBotMarketingSurvey(platform, chatId, senderId || chatId, permitNo, sendFn, db, rawMsg);
+            }
+
+            if (startPayload === 'loyalty' || startPayload === 'club') {
+                awardLoyaltyPoints(db, {
+                    chatId: senderId || chatId,
+                    platform,
+                    eventType: 'BOT_JOIN',
+                    points: LOYALTY_POINTS.BOT_JOIN,
+                    referenceId: `join_chat_${platform}_${senderId || chatId}`,
+                    note: 'امتیاز خوش‌آمدگویی عضویت در بات'
+                });
+                saveDb(db);
+                const { msg, inline_keyboard } = renderLoyaltyClubTextAndKeyboard(db, platform, chatId, senderId || chatId);
+                return sendFn(chatId, msg, { reply_markup: { inline_keyboard } });
+            }
+        }
+
         // --- ONBOARDING FOR GUESTS ---
         if (!user && !isGroup && session.state === 'IDLE') {
             const sub = db.botSubscribers.find(s => (platform === 'telegram' && s.telegramChatId == chatId) || (platform === 'bale' && s.baleChatId == chatId));
@@ -1983,11 +2258,11 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
             // If sub exists but lacks info, and we haven't asked yet or user just started
             if (sub && !sub.fullName && !sub.mobile && !sub.birthday && session.state === 'IDLE') {
                 session.state = 'GUEST_REG_CONFIRM';
-                return sendFn(chatId, `🎉 خوش آمدید! آیا مایل هستید پروفایل خود را تکمیل کنید تا از خدمات بهتر ما بهره‌مند شوید؟ (اختیاری)`, {
+                return sendFn(chatId, `🎉 خوش آمدید! آیا مایل هستید پروفایل خود را تکمیل کنید تا علاوه بر دریافت **+${LOYALTY_POINTS.BOT_JOIN} امتیاز باشگاه مشتریان**، دسترسی سریع به فاکتورها و مانده حساب داشته باشید؟ (اختیاری)`, {
                     reply_markup: {
                         inline_keyboard: [
-                            [{ text: '✅ بله، تکمیل مشخصات', callback_data: 'GUEST_START_REG' }],
-                            [{ text: 'خیر، بعداً', callback_data: 'GUEST_MAIN' }]
+                            [{ text: '✅ بله، تکمیل مشخصات (+۳۰ امتیاز)', callback_data: 'GUEST_START_REG' }],
+                            [{ text: 'خیر، ورود به منوی اصلی', callback_data: 'GUEST_MAIN' }]
                         ]
                     }
                 });
@@ -1998,12 +2273,11 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
             const guestMenu = [
                 [{ text: '📦 لیست محصولات و قیمت', callback_data: 'GUEST_PRODUCTS' }],
                 [{ text: '🛒 ثبت سفارش خرید', callback_data: 'GUEST_ORDER' }],
-                [{ text: '📑 تبدیل و ادغام عکس/PDF به تک‌فایل PDF', callback_data: 'ACT_MERGE_PDF_START' }],
+                [{ text: '💰 استعلام مانده حساب من', callback_data: 'GUEST_BALANCE_REQUEST' }, { text: '🧾 فاکتورهای فروش (PDF)', callback_data: 'GUEST_MY_INVOICES' }],
+                [{ text: '🏆 باشگاه مشتریان و امتیازات من', callback_data: 'GUEST_LOYALTY' }, { text: '⭐ نظرسنجی (+۵۰ امتیاز)', callback_data: 'GUEST_SURVEY_PICK' }],
                 [{ text: '📞 ارتباط با بخش فروش (تیکت)', callback_data: 'GUEST_CONTACT' }],
-                [{ text: '💰 استعلام مانده حساب من', callback_data: 'GUEST_BALANCE_REQUEST' }],
-                [{ text: '🧾 فاکتورهای فروش من (PDF)', callback_data: 'GUEST_MY_INVOICES' }],
-                [{ text: '🔍 پیگیری درخواست', callback_data: 'GUEST_TRACK' }],
-                [{ text: '🏢 اطلاعات شرکت', callback_data: 'GUEST_COMPANY_INFO' }]
+                [{ text: '📑 تبدیل و ادغام عکس/PDF به تک‌فایل PDF', callback_data: 'ACT_MERGE_PDF_START' }],
+                [{ text: '🔍 پیگیری درخواست', callback_data: 'GUEST_TRACK' }, { text: '🏢 اطلاعات شرکت', callback_data: 'GUEST_COMPANY_INFO' }]
             ];
             
             guestMenu.push([{ text: '🆔 نمایش شناسه چت من', callback_data: 'GUEST_SHOW_ID' }]);
@@ -2014,7 +2288,7 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
                 });
             }
 
-            return sendFn(chatId, `👋 خوش آمدید کاربر گرامی.\n\nشما به عنوان کاربر مهمان/مشتری وارد شده‌اید. لطفاً یکی از گزینه‌های زیر را انتخاب کنید:`, {
+            return sendFn(chatId, `👋 خوش آمدید مشتری گرامی.\n\nاز طریق منوی زیر می‌توانید فاکتورهای رسمی PDF، مانده حساب آنلاین، امتیازات باشگاه مشتریان و پیگیری ارسال‌های خود را مشاهده کنید:`, {
                 reply_markup: {
                     inline_keyboard: guestMenu
                 }
@@ -2462,6 +2736,10 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
                 `✅ *کد مشتری \`${code}\` ثبت شد.*\n\n🧾 *لیست فاکتورهای فروش شما (${invoices.length} فاکتور اخیر):*\nبرای دریافت فایل PDF، روی فاکتور مورد نظر کلیک کنید:`,
                 { reply_markup: { inline_keyboard: invButtons } }
             );
+        }
+
+        if (session.state === 'GUEST_SURVEY_WAIT_COMMENT') {
+            return finalizeInBotMarketingSurvey(platform, chatId, senderId || chatId, text, sendFn, db);
         }
 
         if (session.state === 'BOT_SAYAN_WAIT_COMPARE_DATES') {
@@ -3661,36 +3939,30 @@ export const notifyCustomerCargoExit = async (p, db = null, manual = false) => {
 
         const sayanAccountInfo = (sTafsili || sCode) ? `\n🔗 *حساب سایان:* کد تفصیلی ${sTafsili || sCode}` : '';
 
-        // Assemble Bot Links for Customer Notification
+        // Create tracking invite token & deep links for Bot-First Loyalty + Survey Funnel
+        const inviteRecord = createOrGetSurveyInvite(freshDb, {
+            permit: p,
+            destName,
+            targetPhone,
+            targetTgId,
+            targetBaleId,
+            accountCode: sTafsili || sCode || '',
+            invoiceAmount: totalAmount
+        });
+        saveDb(freshDb);
+
+        const deepLinks = buildBotSurveyDeepLinks(settings, p.permitNumber, inviteRecord?.token || '');
+
+        // Assemble Bot Links for Customer Notification (prioritizing personalized ?start=survey_<permit> deep-links)
         const botLinksList = [];
-        const rawBale = (settings.customerExitBaleBotUrl || '').trim();
-        const rawTele = (settings.customerExitTelegramBotUrl || '').trim();
         const rawOther = (settings.customerExitOtherBotUrl || '').trim();
 
-        if (rawBale) {
-            let baleUrl = rawBale;
-            if (!baleUrl.startsWith('http://') && !baleUrl.startsWith('https://')) {
-                const cleanHandle = baleUrl.replace(/^@/, '').trim();
-                baleUrl = `https://ble.ir/${cleanHandle}`;
-            }
-            botLinksList.push(`🔹 *ربات بله:* ${baleUrl}`);
-        } else if (settings.baleBotUsername) {
-            const cleanHandle = String(settings.baleBotUsername).replace(/^@/, '').trim();
-            botLinksList.push(`🔹 *ربات بله:* https://ble.ir/${cleanHandle}`);
+        if (deepLinks.baleUrl) {
+            botLinksList.push(`🔹 *ربات بله (نظرسنجی + فاکتور PDF و ۵۰ امتیاز):* ${deepLinks.baleUrl}`);
         }
-
-        if (rawTele) {
-            let teleUrl = rawTele;
-            if (!teleUrl.startsWith('http://') && !teleUrl.startsWith('https://')) {
-                const cleanHandle = teleUrl.replace(/^@/, '').trim();
-                teleUrl = `https://t.me/${cleanHandle}`;
-            }
-            botLinksList.push(`🔹 *ربات تلگرام:* ${teleUrl}`);
-        } else if (settings.telegramBotUsername) {
-            const cleanHandle = String(settings.telegramBotUsername).replace(/^@/, '').trim();
-            botLinksList.push(`🔹 *ربات تلگرام:* https://t.me/${cleanHandle}`);
+        if (deepLinks.telegramUrl) {
+            botLinksList.push(`🔹 *ربات تلگرام (نظرسنجی + فاکتور PDF و ۵۰ امتیاز):* ${deepLinks.telegramUrl}`);
         }
-
         if (rawOther) {
             botLinksList.push(`🔹 *سامانه / سایر پیام‌رسان‌ها:* ${rawOther}`);
         }
@@ -3702,17 +3974,15 @@ export const notifyCustomerCargoExit = async (p, db = null, manual = false) => {
             });
         }
 
-        const inviteHeading = (settings.customerExitBotInviteText || '').trim() || 
-            'جهت پیگیری آنلاین بار، دریافت فاکتورها، مانده حساب و ثبت سفارشات، می‌توانید از ربات‌های هوشمند ما استفاده فرمایید:';
+        const inviteHeading = (settings.customerExitBotInviteText || '').trim() ||
+            `با ورود به بات و پاسخ به ۶ سوال لمسی (زیر ۱ دقیقه)، +${LOYALTY_POINTS.SURVEY_COMPLETE} امتیاز باشگاه مشتریان دریافت کنید و بلافاصله فاکتور رسمی PDF و مانده حساب خود را ببینید:`;
 
         const botLinksBlock = botLinksList.length > 0
-            ? `\n\n🤖 *${inviteHeading}*\n${botLinksList.join('\n')}`
+            ? `\n\n🎁 *${inviteHeading}*\n${botLinksList.join('\n')}`
             : '';
 
-        const effectiveSurveyUrl = (settings.customerSurveyUrl || '').trim() || 
-            `${(settings.appBaseUrl || 'https://dlkam.ir').replace(/\/+$/, '')}/#customer-survey?id=${p.permitNumber}`;
-
-        const surveyBlock = `\n\n⭐ *فرم نظرسنجی و ارزیابی کیفیت محصولات و خدمات:*\n${effectiveSurveyUrl}`;
+        const effectiveSurveyUrl = deepLinks.webUrl;
+        const surveyBlock = `\n\n🌐 *لینک تکمیل سریع در مرورگر (با همگام‌سازی امتیاز باشگاه):*\n${effectiveSurveyUrl}`;
 
         // Formulate customer message with all requested details
         const customerCaption = 
@@ -3735,6 +4005,13 @@ export const notifyCustomerCargoExit = async (p, db = null, manual = false) => {
             botLinksBlock +
             surveyBlock +
             `\n\nبا سپاس از اعتماد و خرید شما 🙏`;
+
+        const botInlineMarkup = {
+            inline_keyboard: [
+                [{ text: `⭐ شرکت در نظرسنجی (+${LOYALTY_POINTS.SURVEY_COMPLETE} امتیاز باشگاه)`, callback_data: `GSRV_GO_${p.permitNumber}` }],
+                [{ text: '🧾 فاکتور PDF و مانده حساب', callback_data: 'GUEST_MY_INVOICES' }, { text: '🏆 باشگاه مشتریان من', callback_data: 'GUEST_LOYALTY' }]
+            ]
+        };
 
         let channelResults = { phone: targetPhone, name: destName, wa: false, tg: false, bale: false };
 
@@ -3764,10 +4041,10 @@ export const notifyCustomerCargoExit = async (p, db = null, manual = false) => {
                 if (tgModule) {
                     const cleanTg = sanitizeGroupId(targetTgId);
                     if (imgBuffer && tgModule.sendBotPhoto) {
-                        await tgModule.sendBotPhoto(cleanTg, imgBuffer, customerCaption);
+                        await tgModule.sendBotPhoto(cleanTg, imgBuffer, customerCaption, { reply_markup: botInlineMarkup });
                         channelResults.tg = true;
                     } else if (tgModule.sendBotMessage) {
-                        await tgModule.sendBotMessage(cleanTg, customerCaption);
+                        await tgModule.sendBotMessage(cleanTg, customerCaption, { reply_markup: botInlineMarkup });
                         channelResults.tg = true;
                     }
                     console.log(`[notifyCustomerCargoExit] ✅ Sent Telegram to customer ${destName} (${cleanTg})`);
@@ -3784,10 +4061,10 @@ export const notifyCustomerCargoExit = async (p, db = null, manual = false) => {
                 if (baleModule) {
                     const cleanBale = sanitizeGroupId(targetBaleId);
                     if (imgBuffer && baleModule.sendBotPhoto) {
-                        await baleModule.sendBotPhoto(cleanBale, imgBuffer, customerCaption);
+                        await baleModule.sendBotPhoto(cleanBale, imgBuffer, customerCaption, { reply_markup: botInlineMarkup });
                         channelResults.bale = true;
                     } else if (baleModule.sendBotMessage) {
-                        await baleModule.sendBotMessage(cleanBale, customerCaption);
+                        await baleModule.sendBotMessage(cleanBale, customerCaption, { reply_markup: botInlineMarkup });
                         channelResults.bale = true;
                     }
                     console.log(`[notifyCustomerCargoExit] ✅ Sent Bale to customer ${destName} (${cleanBale})`);
@@ -3800,7 +4077,7 @@ export const notifyCustomerCargoExit = async (p, db = null, manual = false) => {
         // 4. Phone-based Bot Fallback
         if (targetPhone && (!channelResults.tg || !channelResults.bale)) {
             try {
-                const botRes = await sendBotMessageByPhone(targetPhone, customerCaption, imgB64);
+                const botRes = await sendBotMessageByPhone(targetPhone, customerCaption, imgB64, { reply_markup: botInlineMarkup });
                 if (botRes) {
                     channelResults.botPhone = true;
                 }
@@ -4918,21 +5195,238 @@ export const handleCallback = async (platform, chatId, userId, data, sendFn, sen
         });
     }
 
+    // --- IN-BOT DIGITAL MARKETING SURVEY & LOYALTY CALLBACKS ---
+    if (data.startsWith('GSRV_') || data.startsWith('GTSRV_')) {
+        if (!String(chatId || '').startsWith('-')) {
+            ensureBotSubscriber(db, platform, userId || chatId);
+        }
+        if (!sessions[chatId]) sessions[chatId] = { state: 'IDLE', data: {} };
+        const surveySession = sessions[chatId];
+        if (!surveySession.data.survey) surveySession.data.survey = { permitNumber: 'عمومی' };
+        const srv = surveySession.data.survey;
+
+        if (data.startsWith('GSRV_GO_')) {
+            const permitNo = data.replace('GSRV_GO_', '').trim();
+            return startInBotMarketingSurvey(platform, chatId, userId || chatId, permitNo, sendFn, db);
+        }
+
+        if (data.startsWith('GSRV_Q_')) {
+            srv.qualityRating = Number(data.replace('GSRV_Q_', '')) || 5;
+            return sendFn(userId, `⭐ *سوال ۲ از ۶ — رضایت از زمان‌بندی ارسال و برخورد راننده/تحویل؟*`, {
+                reply_markup: {
+                    inline_keyboard: [[
+                        { text: '۱ 😡', callback_data: 'GSRV_D_1' },
+                        { text: '۲ 👎', callback_data: 'GSRV_D_2' },
+                        { text: '۳ 😐', callback_data: 'GSRV_D_3' },
+                        { text: '۴ 👍', callback_data: 'GSRV_D_4' },
+                        { text: '۵ 🌟', callback_data: 'GSRV_D_5' }
+                    ]]
+                }
+            });
+        }
+
+        if (data.startsWith('GSRV_D_')) {
+            const val = Number(data.replace('GSRV_D_', '')) || 5;
+            srv.deliveryRating = val;
+            srv.courtesyRating = val;
+            srv.supportRating = Math.round(((srv.qualityRating || 5) + val) / 2);
+            srv.overallRating = srv.supportRating;
+            return sendFn(userId, `📊 *سوال ۳ از ۶ (شاخص استاندارد NPS)*\nچقدر احتمال دارد محصولات ما را به سایر همکاران و تولیدی‌ها معرفی کنید؟ (۰ = اصلاً | ۱۰ = حتماً)`, {
+                reply_markup: {
+                    inline_keyboard: [
+                        [0, 1, 2, 3, 4, 5].map(n => ({ text: `${n}`, callback_data: `GSRV_NPS_${n}` })),
+                        [6, 7, 8, 9, 10].map(n => ({ text: `${n}`, callback_data: `GSRV_NPS_${n}` }))
+                    ]
+                }
+            });
+        }
+
+        if (data.startsWith('GSRV_NPS_')) {
+            srv.npsScore = Number(data.replace('GSRV_NPS_', ''));
+            return sendFn(userId, `⚡ *سوال ۴ از ۶ (شاخص سهولت خرید CES)*\nفرآیند ثبت سفارش، هماهنگی فروش و تحویل بار چقدر برای شما آسان بود؟`, {
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: '۵ - بسیار روان و عالی', callback_data: 'GSRV_CES_5' }],
+                        [{ text: '۴ - خوب و راحت', callback_data: 'GSRV_CES_4' }],
+                        [{ text: '۳ - معمولی', callback_data: 'GSRV_CES_3' }],
+                        [{ text: '۲ - کمی زمان‌بر و سخت', callback_data: 'GSRV_CES_2' }, { text: '۱ - خیلی سخت', callback_data: 'GSRV_CES_1' }]
+                    ]
+                }
+            });
+        }
+
+        if (data.startsWith('GSRV_CES_')) {
+            srv.cesScore = Number(data.replace('GSRV_CES_', '')) || 5;
+            if (srv.skipDiscovery && srv.discoveryChannel && srv.topBuyingDriver) {
+                const volBtns = SURVEY_TAXONOMY.monthlyVolumeBrackets.map((b, idx) => ([{
+                    text: b.label,
+                    callback_data: `GSRV_VOL_${idx}`
+                }]));
+                return sendFn(userId, `📦 *سوال ۵ از ۶ (برآورد مصرف و تقاضا)*\nمیانگین مصرف ماهانه مجموعه شما در محصولات نساجی تقریباً چقدر است؟`, {
+                    reply_markup: { inline_keyboard: volBtns }
+                });
+            }
+            const chBtns = SURVEY_TAXONOMY.discoveryChannels.map((label, idx) => ([{
+                text: label,
+                callback_data: `GSRV_CH_${idx}`
+            }]));
+            return sendFn(userId, `📣 *سوال ۵ از ۶ (تحلیل بازار و کانال آشنایی)*\nنخستین بار از چه طریقی با کارخانه ما آشنا شدید؟`, {
+                reply_markup: { inline_keyboard: chBtns }
+            });
+        }
+
+        if (data.startsWith('GSRV_CH_')) {
+            const idx = Number(data.replace('GSRV_CH_', ''));
+            srv.discoveryChannel = SURVEY_TAXONOMY.discoveryChannels[idx] || '';
+            const drBtns = SURVEY_TAXONOMY.buyingDrivers.map((label, i) => ([{
+                text: label,
+                callback_data: `GSRV_DR_${i}`
+            }]));
+            return sendFn(userId, `🎯 *مهم‌ترین معیار شما در مقایسه با سایر تامین‌کنندگان و رقبا چیست؟*`, {
+                reply_markup: { inline_keyboard: drBtns }
+            });
+        }
+
+        if (data.startsWith('GSRV_DR_')) {
+            const idx = Number(data.replace('GSRV_DR_', ''));
+            srv.topBuyingDriver = SURVEY_TAXONOMY.buyingDrivers[idx] || '';
+            const volBtns = SURVEY_TAXONOMY.monthlyVolumeBrackets.map((b, i) => ([{
+                text: b.label,
+                callback_data: `GSRV_VOL_${i}`
+            }]));
+            return sendFn(userId, `📦 *سوال ۶ از ۶ — برآورد مصرف ماهانه مجموعه شما چقدر است؟*`, {
+                reply_markup: { inline_keyboard: volBtns }
+            });
+        }
+
+        if (data.startsWith('GSRV_VOL_')) {
+            const idx = Number(data.replace('GSRV_VOL_', ''));
+            srv.monthlyVolumeBracket = SURVEY_TAXONOMY.monthlyVolumeBrackets[idx]?.label || '';
+            const psBtns = SURVEY_TAXONOMY.priceSensitivities.map((label, i) => ([{
+                text: label,
+                callback_data: `GSRV_PS_${i}`
+            }]));
+            return sendFn(userId, `💰 *رویکرد قیمتی و حساسیت مجموعه شما هنگام سفارش‌گذاری چگونه است؟*`, {
+                reply_markup: { inline_keyboard: psBtns }
+            });
+        }
+
+        if (data.startsWith('GSRV_PS_')) {
+            const idx = Number(data.replace('GSRV_PS_', ''));
+            srv.priceSensitivity = SURVEY_TAXONOMY.priceSensitivities[idx] || '';
+            const prdBtns = SURVEY_TAXONOMY.interestedProducts.map((label, i) => ([{
+                text: `➕ ${label}`,
+                callback_data: `GSRV_PRD_${i}`
+            }]));
+            prdBtns.push([{ text: 'فعلاً همین محصول فعلی را نیاز دارم', callback_data: 'GSRV_PRD_NONE' }]);
+            return sendFn(userId, `🧵 *در خریدهای آینده کدام یک از محصولات جدید یا تکمیلی کارخانه را نیاز خواهید داشت؟*`, {
+                reply_markup: { inline_keyboard: prdBtns }
+            });
+        }
+
+        if (data.startsWith('GSRV_PRD_')) {
+            const rawIdx = data.replace('GSRV_PRD_', '');
+            if (rawIdx !== 'NONE') {
+                const chosen = SURVEY_TAXONOMY.interestedProducts[Number(rawIdx)];
+                if (chosen) srv.interestedProducts = [chosen];
+            } else {
+                srv.interestedProducts = [];
+            }
+            surveySession.state = 'GUEST_SURVEY_WAIT_COMMENT';
+            return sendFn(userId, `💬 *گام پایانی:* اگر نظر، پیشنهاد یا نکته خاصی درباره این بارگیری دارید همینجا بنویسید (یا دکمه زیر را لمس کنید تا امتیاز باشگاه بلافاصله واریز شود):`, {
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: `✅ ثبت نهایی و دریافت +${LOYALTY_POINTS.SURVEY_COMPLETE} امتیاز باشگاه`, callback_data: 'GSRV_FINISH' }]
+                    ]
+                }
+            });
+        }
+
+        if (data === 'GSRV_FINISH') {
+            return finalizeInBotMarketingSurvey(platform, chatId, userId || chatId, '', sendFn, db);
+        }
+
+        if (data.startsWith('GTSRV_')) {
+            const parts = data.replace('GTSRV_', '').split('_');
+            const ticketId = parts[0];
+            const score = Number(parts[1]) || 5;
+            const ticket = (db.tickets || []).find(t => String(t.id) === String(ticketId));
+            if (ticket) {
+                ticket.ticketRating = score;
+                ticket.updatedAt = Date.now();
+                if (score <= 2) {
+                    ticket.status = 'OPEN';
+                    ticket.priority = 'URGENT';
+                    ticket.messages.push({
+                        id: generateUUID(),
+                        sender: 'customer',
+                        text: `⚠️ مشتری امتیاز رضایت پایین (${score}/5) به بسته شدن این تیکت داد؛ تیکت جهت بررسی مجدد بازگشایی شد.`,
+                        timestamp: new Date().toISOString()
+                    });
+                    saveDb(db);
+                    await notifyAutoRecoveryTicketAlert(db, ticket, { comment: `امتیاز تیکت ${score}/5` });
+                    return sendFn(userId, `🙏 از صداقت شما سپاسگزاریم. تیکت #${ticketId} مجدداً با اولویت فوری باز شد تا مدیر فروش موضوع را برطرف نماید.`, {
+                        reply_markup: { inline_keyboard: [[{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]] }
+                    });
+                }
+            }
+            const loy = awardLoyaltyPoints(db, {
+                chatId: userId || chatId,
+                platform,
+                customerName: ticket?.customerName,
+                eventType: 'TICKET_MICRO_CSAT',
+                points: LOYALTY_POINTS.TICKET_MICRO_CSAT,
+                referenceId: `ticket_${ticketId}`,
+                note: `ارزیابی کیفیت پاسخگویی تیکت #${ticketId}`
+            });
+            saveDb(db);
+            return sendFn(userId, `✅ سپاس از ارزیابی شما! *+${loy.awarded} امتیاز باشگاه* ثبت شد (مجموع: *${loy.totalPoints}* امتیاز).`, {
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: '🏆 باشگاه مشتریان من', callback_data: 'GUEST_LOYALTY' }, { text: '🧾 فاکتورهای PDF', callback_data: 'GUEST_MY_INVOICES' }],
+                        [{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]
+                    ]
+                }
+            });
+        }
+        return;
+    }
+
     // Allow Guest callbacks even for registered users (Admin access to customer menus)
     if (data.startsWith('GUEST_') || data.startsWith('SALES_GROUP_') || data.startsWith('SALES_SUB')) {
         if (!String(chatId || '').startsWith('-')) {
             ensureBotSubscriber(db, platform, userId || chatId);
+        }
+        if (data === 'GUEST_LOYALTY') {
+            const { msg, inline_keyboard } = renderLoyaltyClubTextAndKeyboard(db, platform, chatId, userId || chatId);
+            return sendFn(userId, msg, { reply_markup: { inline_keyboard } });
+        }
+        if (data === 'GUEST_REFERRAL') {
+            const tgHandle = (settings.customerExitTelegramBotUrl || settings.telegramBotUsername || '').replace(/^https?:\/\/t\.me\//i, '').replace(/^@/, '').split(/[/?#]/)[0].trim();
+            const baleHandle = (settings.customerExitBaleBotUrl || settings.baleBotUsername || '').replace(/^https?:\/\/ble\.ir\//i, '').replace(/^@/, '').split(/[/?#]/)[0].trim();
+            const tgLink = tgHandle ? `https://t.me/${tgHandle}?start=ref_${userId}` : '';
+            const baleLink = baleHandle ? `https://ble.ir/${baleHandle}?start=ref_${userId}` : '';
+            const msg =
+                `🎁 *دعوت از همکاران و دریافت +${LOYALTY_POINTS.REFERRAL_BONUS} امتیاز باشگاه*\n\n` +
+                `با ارسال لینک اختصاصی زیر برای همکاران و خریداران نخ، به محض ورود آن‌ها به بات، *+${LOYALTY_POINTS.REFERRAL_BONUS} امتیاز باشگاه* به‌صورت خودکار به حساب شما واریز می‌شود:\n` +
+                (tgLink ? `\n🔹 تلگرام: ${tgLink}` : '') +
+                (baleLink ? `\n🔹 بله: ${baleLink}` : '');
+            return sendFn(userId, msg, {
+                reply_markup: { inline_keyboard: [[{ text: '🏆 بازگشت به باشگاه', callback_data: 'GUEST_LOYALTY' }], [{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]] }
+            });
+        }
+        if (data === 'GUEST_SURVEY_PICK') {
+            return startInBotMarketingSurvey(platform, chatId, userId || chatId, 'عمومی', sendFn, db);
         }
         if (data === 'GUEST_MAIN') {
             session.state = 'IDLE';
             const guestMenu = [
                 [{ text: '📦 لیست محصولات و قیمت', callback_data: 'GUEST_PRODUCTS' }],
                 [{ text: '🛒 ثبت سفارش خرید', callback_data: 'GUEST_ORDER' }],
+                [{ text: '💰 استعلام مانده حساب من', callback_data: 'GUEST_BALANCE_REQUEST' }, { text: '🧾 فاکتورهای فروش (PDF)', callback_data: 'GUEST_MY_INVOICES' }],
+                [{ text: '🏆 باشگاه مشتریان و امتیازات من', callback_data: 'GUEST_LOYALTY' }, { text: '⭐ نظرسنجی (+۵۰ امتیاز)', callback_data: 'GUEST_SURVEY_PICK' }],
                 [{ text: '🎫 ثبت تیکت / ارتباط با پشتیبانی', callback_data: 'GUEST_CONTACT_FLOW' }],
-                [{ text: '💰 استعلام مانده حساب من', callback_data: 'GUEST_BALANCE_REQUEST' }],
-                [{ text: '🧾 فاکتورهای فروش من (PDF)', callback_data: 'GUEST_MY_INVOICES' }],
-                [{ text: '🔍 پیگیری تیکت یا سفارش', callback_data: 'GUEST_TRACK' }],
-                [{ text: '🏢 اطلاعات شرکت و حساب‌ها', callback_data: 'GUEST_COMPANY_INFO' }]
+                [{ text: '🔍 پیگیری تیکت یا سفارش', callback_data: 'GUEST_TRACK' }, { text: '🏢 اطلاعات شرکت', callback_data: 'GUEST_COMPANY_INFO' }]
             ];
             
             if (settings.botStoreLinks && settings.botStoreLinks.length > 0) {
