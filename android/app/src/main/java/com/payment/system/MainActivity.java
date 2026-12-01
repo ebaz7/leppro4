@@ -69,6 +69,8 @@ public class MainActivity extends BridgeActivity {
     private static final int REQ_MEDIA_PERMISSION = 1094;
     private ScheduledExecutorService nativePollExecutor;
     private volatile String pendingNotificationTargetUrl = null;
+    private volatile String pendingNotificationTitle = null;
+    private volatile String pendingNotificationBody = null;
     private PermissionRequest pendingWebViewPermissionRequest = null;
     private BroadcastReceiver hardwareBarcodeReceiver = null;
     private boolean isBarcodeReceiverRegistered = false;
@@ -625,17 +627,28 @@ public class MainActivity extends BridgeActivity {
                 }
             }
 
-            // Synthesize targetUrl from FCM data keys if url was not explicitly provided
-            if (rawTarget == null || rawTarget.trim().isEmpty()) {
+            String pv = intent.getStringExtra("pv");
+            if (pv == null || pv.trim().isEmpty()) {
+                pv = intent.getStringExtra("senderUsername");
+            }
+            String group = intent.getStringExtra("group");
+            if (group == null || group.trim().isEmpty()) {
+                group = intent.getStringExtra("groupId");
+            }
+            String task = intent.getStringExtra("task");
+            if (task == null || task.trim().isEmpty()) {
+                task = intent.getStringExtra("taskId");
+            }
+
+            // Synthesize targetUrl from FCM/extra data keys if url was not explicitly provided
+            if (rawTarget == null || rawTarget.trim().isEmpty() || "null".equalsIgnoreCase(rawTarget.trim())) {
+                rawTarget = "";
                 String tab = intent.getStringExtra("tab");
                 String meetingId = intent.getStringExtra("meetingId");
                 String orderId = intent.getStringExtra("orderId");
                 String permitId = intent.getStringExtra("permitId");
                 String requestId = intent.getStringExtra("requestId");
                 String letterId = intent.getStringExtra("letterId");
-                String pv = intent.getStringExtra("pv");
-                String group = intent.getStringExtra("group");
-                String task = intent.getStringExtra("task");
 
                 String txId = intent.getStringExtra("txId");
                 String permitNumber = intent.getStringExtra("permitNumber");
@@ -660,10 +673,12 @@ public class MainActivity extends BridgeActivity {
                     rawTarget = "/secretariat?letterId=" + Uri.encode(letterId);
                 } else if (txId != null && !txId.isEmpty()) {
                     rawTarget = "/warehouse?txId=" + Uri.encode(txId);
-                } else if (pv != null && !pv.isEmpty()) {
-                    rawTarget = "/chat?pv=" + Uri.encode(pv);
-                } else if (group != null && !group.isEmpty()) {
-                    rawTarget = "/chat?group=" + Uri.encode(group) + (task != null && !task.isEmpty() ? "&task=" + Uri.encode(task) : "");
+                } else if (pv != null && !pv.trim().isEmpty()) {
+                    rawTarget = "/chat?pv=" + Uri.encode(pv.trim());
+                } else if (group != null && !group.trim().isEmpty()) {
+                    rawTarget = "/chat?group=" + Uri.encode(group.trim()) + (task != null && !task.trim().isEmpty() ? "&task=" + Uri.encode(task.trim()) : "");
+                } else if (task != null && !task.trim().isEmpty()) {
+                    rawTarget = "/chat?task=" + Uri.encode(task.trim());
                 } else if (tab != null && !tab.isEmpty()) {
                     rawTarget = "/" + tab.replaceFirst("^/+", "");
                 }
@@ -690,7 +705,11 @@ public class MainActivity extends BridgeActivity {
             }
 
             final String finalTarget = cleanTarget;
+            final String finalTitle = title != null ? title : "";
+            final String finalBody = body != null ? body : "";
             pendingNotificationTargetUrl = finalTarget;
+            pendingNotificationTitle = finalTitle;
+            pendingNotificationBody = finalBody;
             intent.removeExtra("targetUrl");
             intent.removeExtra("url");
             intent.removeExtra("notifTitle");
@@ -699,8 +718,8 @@ public class MainActivity extends BridgeActivity {
             if (this.getBridge() != null && this.getBridge().getWebView() != null) {
                 final WebView webView = this.getBridge().getWebView();
                 final String quotedUrl = org.json.JSONObject.quote(finalTarget);
-                final String quotedTitle = org.json.JSONObject.quote(title != null ? title : "");
-                final String quotedBody = org.json.JSONObject.quote(body != null ? body : "");
+                final String quotedTitle = org.json.JSONObject.quote(finalTitle);
+                final String quotedBody = org.json.JSONObject.quote(finalBody);
                 webView.postDelayed(() -> {
                     try {
                         webView.evaluateJavascript(
@@ -1187,7 +1206,31 @@ public class MainActivity extends BridgeActivity {
         public String consumePendingNotificationUrl() {
             String url = pendingNotificationTargetUrl;
             pendingNotificationTargetUrl = null;
+            pendingNotificationTitle = null;
+            pendingNotificationBody = null;
             return url != null ? url : "";
+        }
+
+        @JavascriptInterface
+        public String consumePendingNotificationPayload() {
+            String url = pendingNotificationTargetUrl;
+            String title = pendingNotificationTitle;
+            String body = pendingNotificationBody;
+            pendingNotificationTargetUrl = null;
+            pendingNotificationTitle = null;
+            pendingNotificationBody = null;
+            if ((url == null || url.isEmpty()) && (title == null || title.isEmpty()) && (body == null || body.isEmpty())) {
+                return "";
+            }
+            try {
+                org.json.JSONObject obj = new org.json.JSONObject();
+                obj.put("url", url != null ? url : "");
+                obj.put("title", title != null ? title : "");
+                obj.put("body", body != null ? body : "");
+                return obj.toString();
+            } catch (Exception e) {
+                return url != null ? url : "";
+            }
         }
 
         @JavascriptInterface

@@ -1,56 +1,254 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
     Cpu,
     Plus,
     Trash2,
-    Edit3,
-    Check,
     X,
     Save,
-    Calculator,
     Calendar,
+    CheckCircle2,
+    FileText,
+    Send,
+    AlertTriangle,
+    Lock,
+    Unlock,
     Layers,
-    Sparkles,
-    RotateCcw,
-    Sliders,
-    ArrowDown,
-    Activity,
-    Info,
-    CheckCircle2
+    PackageCheck
 } from 'lucide-react';
-import { ProductionMachine, ProductionLineGroup, ProductionPlanConfig } from '../types';
+import {
+    ProductionMachine,
+    ProductionLineGroup,
+    ProductionPlanConfig,
+    ProductionYarnRun
+} from '../types';
 import toast from 'react-hot-toast';
 import { getEffectiveApiUrl } from '../services/apiService';
+import { exportReportHtmlSmart, generatePdfFromHtml } from '../utils/pdfGenerator';
 
 interface ProductionPlanManagerProps {
     dateFrom: string;
     dateTo: string;
     currentPlan: ProductionPlanConfig | null;
     availableGroups: string[]; // List of master groups from Sayan
+    availableItems?: string[]; // List of live item/yarn names from Sayan
     onPlanUpdated?: (updatedPlan: ProductionPlanConfig, newIdealTargets?: any) => void;
     className?: string;
 }
 
-/**
- * Standard Textile Capacity Formula:
- * Daily Production (kg) = (yarnCount * 60 * 24 * positionsCount * speedMpm) / 9,000,000
- * In case efficiency is provided: daily * (efficiencyPct / 100)
- */
-export function calculateMachineDailyCapacity(machine: ProductionMachine): number {
-    const yarn = Number(machine.yarnCount) || 0;
-    const pos = Number(machine.positionsCount) || 0;
-    const spd = Number(machine.speedMpm) || 0;
-    const eff = Number(machine.efficiencyPct ?? 100) / 100;
+const DEFAULT_LINE_GROUPS: ProductionLineGroup[] = [
+    {
+        groupName: 'dty یا پلی استر',
+        machines: [
+            { id: 'm_dty_1', code: 'DTY-01', name: 'دستگاه DTY شماره ۱ (بارمگ)', yarnCount: 150, positionsCount: 288, defectivePositions: 0, speedMpm: 800, efficiencyPct: 100, active: true },
+            { id: 'm_dty_2', code: 'DTY-02', name: 'دستگاه DTY شماره ۲ (بارمگ)', yarnCount: 150, positionsCount: 288, defectivePositions: 0, speedMpm: 800, efficiencyPct: 100, active: true },
+            { id: 'm_dty_3', code: 'DTY-03', name: 'دستگاه DTY شماره ۳ (تکستچره)', yarnCount: 75, positionsCount: 240, defectivePositions: 0, speedMpm: 750, efficiencyPct: 100, active: true },
+            { id: 'm_dty_4', code: 'DTY-04', name: 'دستگاه DTY شماره ۴ (تکستچره)', yarnCount: 300, positionsCount: 216, defectivePositions: 0, speedMpm: 700, efficiencyPct: 100, active: true }
+        ]
+    },
+    {
+        groupName: 'POY',
+        machines: [
+            { id: 'm_poy_1', code: 'POY-01', name: 'خط ریسندگی POY شماره ۱', yarnCount: 250, positionsCount: 144, defectivePositions: 0, speedMpm: 2800, efficiencyPct: 100, active: true },
+            { id: 'm_poy_2', code: 'POY-02', name: 'خط ریسندگی POY شماره ۲', yarnCount: 130, positionsCount: 144, defectivePositions: 0, speedMpm: 3000, efficiencyPct: 100, active: true }
+        ]
+    },
+    {
+        groupName: 'کش',
+        machines: [
+            { id: 'm_el_1', code: 'EL-01', name: 'دستگاه بافت کش شماره ۱', yarnCount: 150, positionsCount: 120, defectivePositions: 0, speedMpm: 450, efficiencyPct: 100, active: true },
+            { id: 'm_el_2', code: 'EL-02', name: 'دستگاه بافت کش شماره ۲', yarnCount: 150, positionsCount: 120, defectivePositions: 0, speedMpm: 450, efficiencyPct: 100, active: true }
+        ]
+    },
+    {
+        groupName: 'اسپاندکس (کاور)',
+        machines: [
+            { id: 'm_sp_1', code: 'SP-01', name: 'دستگاه کاورینگ اسپاندکس ۱', yarnCount: 70, positionsCount: 128, defectivePositions: 0, speedMpm: 550, efficiencyPct: 100, active: true },
+            { id: 'm_sp_2', code: 'SP-02', name: 'دستگاه کاورینگ اسپاندکس ۲', yarnCount: 140, positionsCount: 128, defectivePositions: 0, speedMpm: 500, efficiencyPct: 100, active: true }
+        ]
+    },
+    {
+        groupName: 'پلی استر شوایتر',
+        machines: [
+            { id: 'm_sch_1', code: 'SCH-01', name: 'دستگاه شوایتر شماره ۱', yarnCount: 150, positionsCount: 48, defectivePositions: 0, speedMpm: 600, efficiencyPct: 100, active: true }
+        ]
+    }
+];
 
-    if (yarn <= 0 || pos <= 0 || spd <= 0) return 0;
-    // Formula: (yarn * 60 * 24 * pos * spd) / 9,000,000
-    const rawDaily = (yarn * 60 * 24 * pos * spd) / 9000000;
-    return rawDaily * eff;
+function escapeHtml(value: unknown): string {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
-export function calculateMachinePeriodCapacity(machine: ProductionMachine, days: number = 1): number {
+export function resolveEffectivePlanDays(
+    ...candidates: Array<number | undefined | null>
+): number {
+    for (const c of candidates) {
+        const n = Number(c);
+        if (Number.isFinite(n) && n >= 1) return Math.round(n);
+    }
+    return 1;
+}
+
+export function calculateYarnRunEfficiencyPct(run: {
+    positionsCount?: number;
+    defectivePositions?: number;
+    efficiencyPct?: number;
+    manualEfficiency?: boolean;
+}): number {
+    const pos = Math.max(0, Number(run?.positionsCount) || 0);
+    const def = Math.min(pos, Math.max(0, Number(run?.defectivePositions) || 0));
+    const healthy = Math.max(0, pos - def);
+    const autoEff = pos > 0 ? Number(((healthy / pos) * 100).toFixed(2)) : 0;
+    if (run?.manualEfficiency === true && run.efficiencyPct !== undefined && run.efficiencyPct !== null) {
+        return Math.min(100, Math.max(0, Number(run.efficiencyPct) || 0));
+    }
+    return autoEff;
+}
+
+/**
+ * Standard Textile Capacity Formula per Yarn Run:
+ * Daily Production (kg) = ((yarnCount * 60 * 24 * positionsCount * speedMpm) / 9,000,000) * (efficiencyPct / 100)
+ * Note: When efficiency is auto-calculated as (positionsCount - defectivePositions) / positionsCount * 100,
+ * this automatically yields output for healthy active positions.
+ */
+export function calculateYarnRunDailyCapacity(run: ProductionYarnRun): number {
+    if (!run || run.active === false) return 0;
+    const yarn = Number(run.yarnCount) || 0;
+    const pos = Math.max(0, Number(run.positionsCount) || 0);
+    const spd = Number(run.speedMpm) || 0;
+    const eff = calculateYarnRunEfficiencyPct(run) / 100;
+    if (yarn <= 0 || pos <= 0 || spd <= 0 || eff <= 0) return 0;
+    return ((yarn * 60 * 24 * pos * spd) / 9000000) * eff;
+}
+
+export function normalizeProductionMachine(machine: ProductionMachine): ProductionMachine {
+    const hasRuns = Array.isArray(machine.yarnRuns) && machine.yarnRuns.length > 0;
+    const totalPositions = Math.max(0, Number(machine.positionsCount) || 0);
+
+    if (hasRuns) {
+        const runs = machine.yarnRuns!.map((r, idx) => {
+            const pos = Math.max(0, Number(r.positionsCount) || 0);
+            const def = Math.min(pos, Math.max(0, Number(r.defectivePositions) || 0));
+            const eff = calculateYarnRunEfficiencyPct({ ...r, positionsCount: pos, defectivePositions: def });
+            return {
+                ...r,
+                id: r.id || `${machine.id}_run_${idx + 1}`,
+                yarnName: r.yarnName || `نخ ${idx + 1} (${r.yarnCount || machine.yarnCount || 150} دنییر)`,
+                yarnCount: Number(r.yarnCount) || 0,
+                positionsCount: pos,
+                defectivePositions: def,
+                speedMpm: Number(r.speedMpm) || 0,
+                efficiencyPct: eff,
+                active: r.active !== false
+            };
+        });
+
+        const activeRuns = runs.filter(r => r.active !== false);
+        const basisRuns = activeRuns.length > 0 ? activeRuns : runs;
+        const allocatedPos = basisRuns.reduce((s, r) => s + r.positionsCount, 0);
+        const totalDef = basisRuns.reduce((s, r) => s + (r.defectivePositions || 0), 0);
+        const healthyPos = Math.max(0, allocatedPos - totalDef);
+        const machineEff = allocatedPos > 0 ? Number(((healthyPos / allocatedPos) * 100).toFixed(2)) : 100;
+
+        return {
+            ...machine,
+            positionsCount: totalPositions > 0 ? totalPositions : allocatedPos,
+            defectivePositions: totalDef,
+            yarnCount: basisRuns[0]?.yarnCount ?? machine.yarnCount ?? 150,
+            speedMpm: basisRuns[0]?.speedMpm ?? machine.speedMpm ?? 750,
+            efficiencyPct: machineEff,
+            yarnRuns: runs
+        };
+    }
+
+    const legacyDef = Math.min(totalPositions, Math.max(0, Number(machine.defectivePositions) || 0));
+    const legacyManualEff =
+        machine.efficiencyPct !== undefined &&
+        machine.efficiencyPct !== null &&
+        legacyDef === 0 &&
+        Number(machine.efficiencyPct) !== 100;
+    const legacyEff = calculateYarnRunEfficiencyPct({
+        positionsCount: totalPositions,
+        defectivePositions: legacyDef,
+        efficiencyPct: machine.efficiencyPct,
+        manualEfficiency: legacyManualEff
+    });
+
+    const initialRun: ProductionYarnRun = {
+        id: `${machine.id}_run_1`,
+        yarnName: machine.name ? `نخ ${machine.yarnCount || 150} (${machine.code || 'اصلی'})` : `نخ ${machine.yarnCount || 150}`,
+        yarnCount: Number(machine.yarnCount) || 0,
+        positionsCount: totalPositions,
+        defectivePositions: legacyDef,
+        speedMpm: Number(machine.speedMpm) || 0,
+        efficiencyPct: legacyEff,
+        manualEfficiency: legacyManualEff,
+        active: machine.active !== false
+    };
+
+    return {
+        ...machine,
+        positionsCount: totalPositions,
+        defectivePositions: legacyDef,
+        efficiencyPct: legacyEff,
+        yarnRuns: [initialRun]
+    };
+}
+
+export function normalizeLineGroups(groups: ProductionLineGroup[] | undefined | null): ProductionLineGroup[] {
+    const source = Array.isArray(groups) && groups.length > 0 ? groups : DEFAULT_LINE_GROUPS;
+    return source.map(g => ({
+        ...g,
+        machines: (g.machines || []).map(m => normalizeProductionMachine(m))
+    }));
+}
+
+export function calculateMachineDailyCapacity(machine: ProductionMachine): number {
+    if (!machine || machine.active === false) return 0;
+    if (Array.isArray(machine.yarnRuns) && machine.yarnRuns.length > 0) {
+        return machine.yarnRuns.reduce((sum, run) => sum + calculateYarnRunDailyCapacity(run), 0);
+    }
+    const yarn = Number(machine.yarnCount) || 0;
+    const pos = Math.max(0, Number(machine.positionsCount) || 0);
+    const spd = Number(machine.speedMpm) || 0;
+    const eff = calculateYarnRunEfficiencyPct(machine) / 100;
+    if (yarn <= 0 || pos <= 0 || spd <= 0 || eff <= 0) return 0;
+    return ((yarn * 60 * 24 * pos * spd) / 9000000) * eff;
+}
+
+export function calculateMachinePeriodCapacity(
+    machine: ProductionMachine,
+    fallbackDays: number = 1,
+    lineDays?: number
+): number {
+    if (!machine || machine.active === false) return 0;
+    if (Array.isArray(machine.yarnRuns) && machine.yarnRuns.length > 0) {
+        return machine.yarnRuns.reduce((sum, run) => {
+            if (run.active === false) return sum;
+            const daily = calculateYarnRunDailyCapacity(run);
+            const effDays = resolveEffectivePlanDays(run.daysCount, machine.daysCount, lineDays, fallbackDays);
+            return sum + daily * effDays;
+        }, 0);
+    }
     const daily = calculateMachineDailyCapacity(machine);
-    return daily * Math.max(1, days);
+    const effDays = resolveEffectivePlanDays(machine.daysCount, lineDays, fallbackDays);
+    return daily * effDays;
+}
+
+async function blobToBase64(blob: Blob): Promise<string> {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onloadend = () => {
+            const res = String(reader.result || '');
+            resolve(res.split(',')[1] || '');
+        };
+        reader.onerror = () => reject(new Error('خطا در تبدیل PDF به باینری'));
+        reader.readAsDataURL(blob);
+    });
 }
 
 export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
@@ -58,14 +256,13 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
     dateTo,
     currentPlan,
     availableGroups,
+    availableItems = [],
     onPlanUpdated,
     className = ''
 }) => {
-    // Days calculation based on date range or user preference
     const calculatedDays = useMemo(() => {
         if (!dateFrom || !dateTo) return 1;
         if (dateFrom === dateTo) return 1;
-        // Standard Persian day difference estimation or fallback
         try {
             const p1 = dateFrom.split('/').map(Number);
             const p2 = dateTo.split('/').map(Number);
@@ -77,7 +274,6 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         return 1;
     }, [dateFrom, dateTo]);
 
-    // Local state for plan configuration
     const [planDays, setPlanDays] = useState<number>(() => currentPlan?.daysCount || calculatedDays || 1);
     const [planScope, setPlanScope] = useState<'daily' | 'monthly' | 'custom'>(() => {
         if (currentPlan?.scopeType === 'monthly') return 'monthly';
@@ -85,108 +281,292 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         return calculatedDays > 1 ? 'custom' : 'daily';
     });
 
-    const [lineGroups, setLineGroups] = useState<ProductionLineGroup[]>(() => {
-        if (currentPlan && Array.isArray(currentPlan.lineGroups) && currentPlan.lineGroups.length > 0) {
-            return JSON.parse(JSON.stringify(currentPlan.lineGroups));
-        }
-        return [
-            {
-                groupName: 'dty یا پلی استر',
-                machines: [
-                    { id: 'm_dty_1', code: 'DTY-01', name: 'دستگاه DTY شماره ۱ (بارمگ)', yarnCount: 150, positionsCount: 288, speedMpm: 800, active: true },
-                    { id: 'm_dty_2', code: 'DTY-02', name: 'دستگاه DTY شماره ۲ (بارمگ)', yarnCount: 150, positionsCount: 288, speedMpm: 800, active: true },
-                    { id: 'm_dty_3', code: 'DTY-03', name: 'دستگاه DTY شماره ۳ (تکستچره)', yarnCount: 75, positionsCount: 240, speedMpm: 750, active: true },
-                    { id: 'm_dty_4', code: 'DTY-04', name: 'دستگاه DTY شماره ۴ (تکستچره)', yarnCount: 300, positionsCount: 216, speedMpm: 700, active: true }
-                ]
-            },
-            {
-                groupName: 'POY',
-                machines: [
-                    { id: 'm_poy_1', code: 'POY-01', name: 'خط ریسندگی POY شماره ۱', yarnCount: 250, positionsCount: 144, speedMpm: 2800, active: true },
-                    { id: 'm_poy_2', code: 'POY-02', name: 'خط ریسندگی POY شماره ۲', yarnCount: 130, positionsCount: 144, speedMpm: 3000, active: true }
-                ]
-            },
-            {
-                groupName: 'کش',
-                machines: [
-                    { id: 'm_el_1', code: 'EL-01', name: 'دستگاه بافت کش شماره ۱', yarnCount: 150, positionsCount: 120, speedMpm: 450, active: true },
-                    { id: 'm_el_2', code: 'EL-02', name: 'دستگاه بافت کش شماره ۲', yarnCount: 150, positionsCount: 120, speedMpm: 450, active: true }
-                ]
-            },
-            {
-                groupName: 'اسپاندکس (کاور)',
-                machines: [
-                    { id: 'm_sp_1', code: 'SP-01', name: 'دستگاه کاورینگ اسپاندکس ۱', yarnCount: 70, positionsCount: 128, speedMpm: 550, active: true },
-                    { id: 'm_sp_2', code: 'SP-02', name: 'دستگاه کاورینگ اسپاندکس ۲', yarnCount: 140, positionsCount: 128, speedMpm: 500, active: true }
-                ]
-            },
-            {
-                groupName: 'پلی استر شوایتر',
-                machines: [
-                    { id: 'm_sch_1', code: 'SCH-01', name: 'دستگاه شوایتر شماره ۱', yarnCount: 150, positionsCount: 48, speedMpm: 600, active: true }
-                ]
-            }
-        ];
-    });
+    const [lineGroups, setLineGroups] = useState<ProductionLineGroup[]>(() =>
+        normalizeLineGroups(currentPlan?.lineGroups)
+    );
 
     const [selectedGroupIndex, setSelectedGroupIndex] = useState<number>(0);
     const [isSaving, setIsSaving] = useState(false);
     const [newGroupNameInput, setNewGroupNameInput] = useState('');
     const [showAddGroupModal, setShowAddGroupModal] = useState(false);
 
-    // Currently active group
+    // Reporting & Bot dispatch controls
+    const [reportScope, setReportScope] = useState<'factory' | 'line' | 'machine'>('factory');
+    const [reportMachineKey, setReportMachineKey] = useState<string>('');
+    const [isSendingBot, setIsSendingBot] = useState(false);
+    const [isExportingPdf, setIsExportingPdf] = useState(false);
+
+    // Sync local state when a new currentPlan is loaded from server (e.g., date range changed)
+    useEffect(() => {
+        if (currentPlan && Array.isArray(currentPlan.lineGroups) && currentPlan.lineGroups.length > 0) {
+            setLineGroups(normalizeLineGroups(currentPlan.lineGroups));
+            if (currentPlan.daysCount) {
+                setPlanDays(Math.max(1, Number(currentPlan.daysCount) || 1));
+            }
+            if (currentPlan.scopeType === 'monthly' || currentPlan.scopeType === 'custom' || currentPlan.scopeType === 'daily') {
+                setPlanScope(currentPlan.scopeType);
+            }
+        }
+    }, [currentPlan]);
+
     const currentGroup = lineGroups[selectedGroupIndex] || lineGroups[0];
 
-    // Grand Totals Calculation
+    // Flatten list of all machines for single-machine report selector
+    const allMachinesIndex = useMemo(() => {
+        const list: { key: string; groupIndex: number; groupName: string; machine: ProductionMachine }[] = [];
+        lineGroups.forEach((grp, gIdx) => {
+            (grp.machines || []).forEach(m => {
+                list.push({
+                    key: `${gIdx}::${m.id}`,
+                    groupIndex: gIdx,
+                    groupName: grp.groupName,
+                    machine: m
+                });
+            });
+        });
+        return list;
+    }, [lineGroups]);
+
+    useEffect(() => {
+        if (allMachinesIndex.length > 0 && !allMachinesIndex.some(x => x.key === reportMachineKey)) {
+            setReportMachineKey(allMachinesIndex[0].key);
+        }
+    }, [allMachinesIndex, reportMachineKey]);
+
+    // Grand Totals & Hierarchical Stats Calculation
     const overallPlanStats = useMemo(() => {
         let totalDailyKg = 0;
         let totalPeriodKg = 0;
         let activeMachinesCount = 0;
         let totalMachinesCount = 0;
+        let totalPositions = 0;
+        let totalDefectivePositions = 0;
 
-        const groupBreakdown: { [grp: string]: { dailyKg: number; periodKg: number; machinesCount: number } } = {};
+        const groupBreakdown: Record<
+            string,
+            {
+                dailyKg: number;
+                periodKg: number;
+                machinesCount: number;
+                effectiveDays: number;
+                totalPositions: number;
+                defectivePositions: number;
+                avgEfficiencyPct: number;
+            }
+        > = {};
+
+        const productSummaryMap = new Map<string, { yarnName: string; dailyKg: number; periodKg: number; positions: number; defective: number; lines: Set<string> }>();
 
         lineGroups.forEach(grp => {
+            const lineEffDays = resolveEffectivePlanDays(grp.daysCount, planDays);
             let grpDaily = 0;
+            let grpPeriod = 0;
             let grpCount = 0;
-            (grp.machines || []).forEach(m => {
+            let grpPositions = 0;
+            let grpDefective = 0;
+
+            (grp.machines || []).forEach(rawM => {
+                const m = normalizeProductionMachine(rawM);
                 totalMachinesCount += 1;
                 if (m.active !== false) {
                     activeMachinesCount += 1;
                     grpCount += 1;
-                    const d = calculateMachineDailyCapacity(m);
-                    grpDaily += d;
+                    const runs = m.yarnRuns || [];
+                    runs.forEach(run => {
+                        if (run.active === false) return;
+                        const runDaily = calculateYarnRunDailyCapacity(run);
+                        const runEffDays = resolveEffectivePlanDays(run.daysCount, m.daysCount, grp.daysCount, planDays);
+                        const runPeriod = runDaily * runEffDays;
+                        const runPos = Math.max(0, Number(run.positionsCount) || 0);
+                        const runDef = Math.min(runPos, Math.max(0, Number(run.defectivePositions) || 0));
+
+                        grpDaily += runDaily;
+                        grpPeriod += runPeriod;
+                        grpPositions += runPos;
+                        grpDefective += runDef;
+
+                        const pName = (run.yarnName || `نخ ${run.yarnCount || 0}`).trim();
+                        const existing = productSummaryMap.get(pName) || {
+                            yarnName: pName,
+                            dailyKg: 0,
+                            periodKg: 0,
+                            positions: 0,
+                            defective: 0,
+                            lines: new Set<string>()
+                        };
+                        existing.dailyKg += runDaily;
+                        existing.periodKg += runPeriod;
+                        existing.positions += runPos;
+                        existing.defective += runDef;
+                        existing.lines.add(grp.groupName);
+                        productSummaryMap.set(pName, existing);
+                    });
                 }
             });
-            const grpPeriod = grpDaily * planDays;
+
             totalDailyKg += grpDaily;
             totalPeriodKg += grpPeriod;
+            totalPositions += grpPositions;
+            totalDefectivePositions += grpDefective;
+
+            const grpAvgEff = grpPositions > 0 ? Number((((grpPositions - grpDefective) / grpPositions) * 100).toFixed(2)) : 100;
             groupBreakdown[grp.groupName] = {
                 dailyKg: grpDaily,
                 periodKg: grpPeriod,
-                machinesCount: grpCount
+                machinesCount: grpCount,
+                effectiveDays: lineEffDays,
+                totalPositions: grpPositions,
+                defectivePositions: grpDefective,
+                avgEfficiencyPct: grpAvgEff
             };
         });
+
+        const factoryAvgEff =
+            totalPositions > 0
+                ? Number((((totalPositions - totalDefectivePositions) / totalPositions) * 100).toFixed(2))
+                : 100;
 
         return {
             totalDailyKg,
             totalPeriodKg,
             activeMachinesCount,
             totalMachinesCount,
-            groupBreakdown
+            totalPositions,
+            totalDefectivePositions,
+            factoryAvgEff,
+            groupBreakdown,
+            productSummary: Array.from(productSummaryMap.values()).sort((a, b) => b.periodKg - a.periodKg)
         };
     }, [lineGroups, planDays]);
 
-    // Handle updating a single machine field
+    // Sync line-level daysCount
+    const handleUpdateGroupDays = (grpIdx: number, rawVal: string) => {
+        const parsed = rawVal.trim() === '' ? undefined : Math.max(1, Math.min(365, parseInt(rawVal, 10) || 1));
+        setLineGroups(prev => {
+            const next = [...prev];
+            if (!next[grpIdx]) return prev;
+            next[grpIdx] = { ...next[grpIdx], daysCount: parsed };
+            return next;
+        });
+    };
+
+    // Update a machine-level field
     const handleUpdateMachine = (grpIdx: number, machineId: string, field: keyof ProductionMachine, value: any) => {
         setLineGroups(prev => {
             const next = [...prev];
             const grp = { ...next[grpIdx] };
-            grp.machines = grp.machines.map(m => {
-                if (m.id === machineId) {
-                    return { ...m, [field]: value };
+            grp.machines = grp.machines.map(rawM => {
+                if (rawM.id !== machineId) return rawM;
+                const updated: ProductionMachine = { ...rawM, [field]: value };
+                // Re-normalize rolled-up summary fields
+                return normalizeProductionMachine(updated);
+            });
+            next[grpIdx] = grp;
+            return next;
+        });
+    };
+
+    // Update a single yarn run row inside a machine (with auto-efficiency from defectivePositions!)
+    const handleUpdateYarnRun = (
+        grpIdx: number,
+        machineId: string,
+        runId: string,
+        field: keyof ProductionYarnRun,
+        value: any
+    ) => {
+        setLineGroups(prev => {
+            const next = [...prev];
+            const grp = { ...next[grpIdx] };
+            grp.machines = grp.machines.map(rawM => {
+                if (rawM.id !== machineId) return rawM;
+                const m = normalizeProductionMachine(rawM);
+                const nextRuns = (m.yarnRuns || []).map(run => {
+                    if (run.id !== runId) return run;
+                    const updatedRun: ProductionYarnRun = { ...run, [field]: value };
+
+                    if (field === 'positionsCount' || field === 'defectivePositions') {
+                        const pos = Math.max(0, Number(updatedRun.positionsCount) || 0);
+                        const def = Math.min(pos, Math.max(0, Number(updatedRun.defectivePositions) || 0));
+                        updatedRun.positionsCount = pos;
+                        updatedRun.defectivePositions = def;
+                        if (updatedRun.manualEfficiency !== true) {
+                            updatedRun.efficiencyPct = pos > 0 ? Number((((pos - def) / pos) * 100).toFixed(2)) : 0;
+                        }
+                    } else if (field === 'efficiencyPct') {
+                        const num = Math.min(100, Math.max(0, Number(value) || 0));
+                        updatedRun.efficiencyPct = num;
+                        updatedRun.manualEfficiency = true;
+                    } else if (field === 'manualEfficiency' && value === false) {
+                        updatedRun.manualEfficiency = false;
+                        updatedRun.efficiencyPct = calculateYarnRunEfficiencyPct({
+                            ...updatedRun,
+                            manualEfficiency: false
+                        });
+                    }
+                    return updatedRun;
+                });
+
+                return normalizeProductionMachine({ ...m, yarnRuns: nextRuns });
+            });
+            next[grpIdx] = grp;
+            return next;
+        });
+    };
+
+    // Add a new yarn run row to an existing machine
+    const handleAddYarnRun = (grpIdx: number, machineId: string) => {
+        setLineGroups(prev => {
+            const next = [...prev];
+            const grp = { ...next[grpIdx] };
+            grp.machines = grp.machines.map(rawM => {
+                if (rawM.id !== machineId) return rawM;
+                const m = normalizeProductionMachine(rawM);
+                const existingRuns = m.yarnRuns || [];
+                const usedPositions = existingRuns
+                    .filter(r => r.active !== false)
+                    .reduce((s, r) => s + (Number(r.positionsCount) || 0), 0);
+                const remainingPositions = Math.max(0, (Number(m.positionsCount) || 0) - usedPositions);
+                const defaultPos = remainingPositions > 0 ? remainingPositions : Math.max(12, Math.round((Number(m.positionsCount) || 144) / 2));
+
+                const newRun: ProductionYarnRun = {
+                    id: `${m.id}_run_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                    yarnName: `نخ ${existingRuns.length + 1} (${m.code || grp.groupName})`,
+                    yarnCount: existingRuns[0]?.yarnCount || m.yarnCount || 150,
+                    positionsCount: defaultPos,
+                    defectivePositions: 0,
+                    speedMpm: existingRuns[0]?.speedMpm || m.speedMpm || 750,
+                    efficiencyPct: 100,
+                    manualEfficiency: false,
+                    active: true
+                };
+                return normalizeProductionMachine({
+                    ...m,
+                    yarnRuns: [...existingRuns, newRun]
+                });
+            });
+            next[grpIdx] = grp;
+            return next;
+        });
+        toast.success('ردیف نخ جدید به دستگاه اضافه شد.');
+    };
+
+    // Delete a yarn run row from a machine
+    const handleDeleteYarnRun = (grpIdx: number, machineId: string, runId: string) => {
+        setLineGroups(prev => {
+            const next = [...prev];
+            const grp = { ...next[grpIdx] };
+            grp.machines = grp.machines.map(rawM => {
+                if (rawM.id !== machineId) return rawM;
+                const m = normalizeProductionMachine(rawM);
+                const remainingRuns = (m.yarnRuns || []).filter(r => r.id !== runId);
+                if (remainingRuns.length === 0) {
+                    toast.error('هر دستگاه باید حداقل یک ردیف نخ داشته باشد.');
+                    return m;
                 }
-                return m;
+                return normalizeProductionMachine({
+                    ...m,
+                    yarnRuns: remainingRuns
+                });
             });
             next[grpIdx] = grp;
             return next;
@@ -198,16 +578,32 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         const grp = lineGroups[grpIdx];
         if (!grp) return;
         const newNum = (grp.machines?.length || 0) + 1;
-        const newMachine: ProductionMachine = {
-            id: `m_${Date.now()}_${Math.random().toString(36).substr(2, 4)}`,
-            code: `${grp.groupName.substring(0, 3).toUpperCase()}-${String(newNum).padStart(2, '0')}`,
+        const newId = `m_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+        const code = `${grp.groupName.substring(0, 3).toUpperCase()}-${String(newNum).padStart(2, '0')}`;
+        const newMachine = normalizeProductionMachine({
+            id: newId,
+            code,
             name: `دستگاه جدید شماره ${newNum}`,
             yarnCount: 150,
             positionsCount: 240,
+            defectivePositions: 0,
             speedMpm: 750,
             efficiencyPct: 100,
-            active: true
-        };
+            active: true,
+            yarnRuns: [
+                {
+                    id: `${newId}_run_1`,
+                    yarnName: `نخ ۱۵۰ دنییر (${code})`,
+                    yarnCount: 150,
+                    positionsCount: 240,
+                    defectivePositions: 0,
+                    speedMpm: 750,
+                    efficiencyPct: 100,
+                    manualEfficiency: false,
+                    active: true
+                }
+            ]
+        });
         setLineGroups(prev => {
             const next = [...prev];
             next[grpIdx] = {
@@ -219,7 +615,6 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         toast.success(`دستگاه جدید به خط ${grp.groupName} افزوده شد.`);
     };
 
-    // Delete a machine
     const handleDeleteMachine = (grpIdx: number, machineId: string) => {
         setLineGroups(prev => {
             const next = [...prev];
@@ -232,7 +627,6 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         toast('دستگاه حذف شد.');
     };
 
-    // Add new line group
     const handleAddNewGroup = () => {
         const cleanName = newGroupNameInput.trim();
         if (!cleanName) {
@@ -244,19 +638,35 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
             return;
         }
 
+        const newId = `m_${Date.now()}_1`;
+        const code = `${cleanName.substring(0, 3).toUpperCase()}-01`;
         const newGroup: ProductionLineGroup = {
             groupName: cleanName,
             machines: [
-                {
-                    id: `m_${Date.now()}_1`,
-                    code: `${cleanName.substring(0, 3).toUpperCase()}-01`,
+                normalizeProductionMachine({
+                    id: newId,
+                    code,
                     name: `دستگاه شماره ۱ (${cleanName})`,
                     yarnCount: 150,
                     positionsCount: 216,
+                    defectivePositions: 0,
                     speedMpm: 700,
                     efficiencyPct: 100,
-                    active: true
-                }
+                    active: true,
+                    yarnRuns: [
+                        {
+                            id: `${newId}_run_1`,
+                            yarnName: `نخ اصلی (${cleanName})`,
+                            yarnCount: 150,
+                            positionsCount: 216,
+                            defectivePositions: 0,
+                            speedMpm: 700,
+                            efficiencyPct: 100,
+                            manualEfficiency: false,
+                            active: true
+                        }
+                    ]
+                })
             ]
         };
 
@@ -267,7 +677,6 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         toast.success(`گروه کالایی «${cleanName}» به پلن تولید اضافه شد.`);
     };
 
-    // Delete an entire group
     const handleDeleteGroup = (grpIdx: number) => {
         const grp = lineGroups[grpIdx];
         if (!grp) return;
@@ -278,7 +687,6 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         toast.success(`گروه «${grp.groupName}» حذف گردید.`);
     };
 
-    // Save Plan to server and apply ideal targets
     const handleSavePlan = async (isDefaultOnly = false) => {
         setIsSaving(true);
         try {
@@ -301,7 +709,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                     dateFrom: isDefaultOnly ? null : dateFrom,
                     dateTo: isDefaultOnly ? null : (dateTo || dateFrom),
                     isDefault: isDefaultOnly,
-                    applyToIdealTargets: true // Sync directly into productionIdealTargets
+                    applyToIdealTargets: true
                 })
             });
 
@@ -322,45 +730,445 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         }
     };
 
+    // Build Comprehensive / Line / Single-Machine RTL A4 PDF HTML + Caption
+    const buildPlanReportPayload = (
+        overrideScope?: 'factory' | 'line' | 'machine',
+        overrideMachineKey?: string
+    ) => {
+        const scope = overrideScope || reportScope;
+        const machineKey = overrideMachineKey || reportMachineKey;
+
+        let targetGroups: ProductionLineGroup[] = [];
+        let scopeTitle = 'گزارش جامع پلن و ظرفیت تولید کل کارخانه (تمامی خطوط و دستگاه‌ها)';
+        let fileSlug = 'Full_Factory';
+
+        if (scope === 'line' && currentGroup) {
+            targetGroups = [currentGroup];
+            scopeTitle = `گزارش پلن و ظرفیت خط تولید: ${currentGroup.groupName}`;
+            fileSlug = `Line_${currentGroup.groupName}`;
+        } else if (scope === 'machine') {
+            const match = allMachinesIndex.find(x => x.key === machineKey) || allMachinesIndex[0];
+            if (match) {
+                const parentGrp = lineGroups[match.groupIndex];
+                targetGroups = [{
+                    groupName: parentGrp.groupName,
+                    daysCount: parentGrp.daysCount,
+                    machines: [match.machine]
+                }];
+                scopeTitle = `گزارش ظرفیت و برنامه تولید دستگاه ${match.machine.code} — ${match.machine.name} (خط ${parentGrp.groupName})`;
+                fileSlug = `Machine_${match.machine.code || 'Unit'}`;
+            }
+        } else {
+            targetGroups = lineGroups;
+        }
+
+        let summaryDailyKg = 0;
+        let summaryPeriodKg = 0;
+        let summaryPositions = 0;
+        let summaryDefective = 0;
+        let summaryMachines = 0;
+        const itemRollup = new Map<string, { name: string; dailyKg: number; periodKg: number; pos: number; def: number }>();
+
+        const sectionsHtml = targetGroups.map(grp => {
+            const lineEffDays = resolveEffectivePlanDays(grp.daysCount, planDays);
+            let lineDailyKg = 0;
+            let linePeriodKg = 0;
+            let linePositions = 0;
+            let lineDefective = 0;
+
+            const rowsHtml = (grp.machines || []).map((rawM, mIdx) => {
+                const m = normalizeProductionMachine(rawM);
+                const mRuns = m.yarnRuns || [];
+                const machineEffDays = resolveEffectivePlanDays(m.daysCount, grp.daysCount, planDays);
+                const mActive = m.active !== false;
+                if (mActive) summaryMachines++;
+
+                let mDaily = 0;
+                let mPeriod = 0;
+                let mPos = 0;
+                let mDef = 0;
+
+                const yarnRowsHtml = mRuns.map((run, rIdx) => {
+                    const rActive = mActive && run.active !== false;
+                    const runDaily = rActive ? calculateYarnRunDailyCapacity(run) : 0;
+                    const runDays = resolveEffectivePlanDays(run.daysCount, m.daysCount, grp.daysCount, planDays);
+                    const runPeriod = runDaily * runDays;
+                    const pos = Math.max(0, Number(run.positionsCount) || 0);
+                    const def = Math.min(pos, Math.max(0, Number(run.defectivePositions) || 0));
+                    const healthy = Math.max(0, pos - def);
+                    const effPct = calculateYarnRunEfficiencyPct(run);
+
+                    if (rActive) {
+                        mDaily += runDaily;
+                        mPeriod += runPeriod;
+                        mPos += pos;
+                        mDef += def;
+
+                        const itemKey = (run.yarnName || `نخ ${run.yarnCount || 0}`).trim();
+                        const prevItem = itemRollup.get(itemKey) || { name: itemKey, dailyKg: 0, periodKg: 0, pos: 0, def: 0 };
+                        prevItem.dailyKg += runDaily;
+                        prevItem.periodKg += runPeriod;
+                        prevItem.pos += pos;
+                        prevItem.def += def;
+                        itemRollup.set(itemKey, prevItem);
+                    }
+
+                    return `
+                        <tr class="${rActive ? '' : 'inactive-row'}">
+                            ${rIdx === 0 ? `<td rowspan="${mRuns.length}" class="machine-cell"><strong>${mIdx + 1}</strong></td>` : ''}
+                            ${rIdx === 0 ? `<td rowspan="${mRuns.length}" class="machine-cell"><div class="mono code-badge">${escapeHtml(m.code)}</div><div class="machine-name">${escapeHtml(m.name)}</div><div class="meta">پوزیشن کل: ${Number(m.positionsCount || 0).toLocaleString('fa-IR')} | بازه دستگاه: ${machineEffDays} روز</div></td>` : ''}
+                            <td class="text-right"><strong>${escapeHtml(run.yarnName || `نخ ${run.yarnCount}`)}</strong>${!rActive ? ' <span class="badge-off">(خاموش)</span>' : ''}</td>
+                            <td class="mono">${Number(run.yarnCount || 0).toLocaleString('fa-IR')}</td>
+                            <td class="mono">${pos.toLocaleString('fa-IR')}</td>
+                            <td class="mono ${def > 0 ? 'text-rose' : ''}">${def.toLocaleString('fa-IR')}</td>
+                            <td class="mono">${healthy.toLocaleString('fa-IR')}</td>
+                            <td class="mono"><strong>${effPct.toFixed(1)}%</strong>${run.manualEfficiency ? ' <small>(دستی)</small>' : ''}</td>
+                            <td class="mono">${Number(run.speedMpm || 0).toLocaleString('fa-IR')}</td>
+                            <td class="mono">${runDays.toLocaleString('fa-IR')} روز</td>
+                            <td class="mono text-emerald"><strong>${Math.round(runDaily).toLocaleString('fa-IR')}</strong></td>
+                            <td class="mono text-indigo"><strong>${Math.round(runPeriod).toLocaleString('fa-IR')}</strong></td>
+                        </tr>
+                    `;
+                }).join('');
+
+                if (mActive) {
+                    lineDailyKg += mDaily;
+                    linePeriodKg += mPeriod;
+                    linePositions += mPos;
+                    lineDefective += mDef;
+                }
+
+                const mSubRow = mRuns.length > 1
+                    ? `<tr class="machine-subtotal">
+                        <td colspan="4" class="text-right">جمع دستگاه ${escapeHtml(m.code)} (${escapeHtml(m.name)})</td>
+                        <td class="mono">${mPos.toLocaleString('fa-IR')}</td>
+                        <td class="mono ${mDef > 0 ? 'text-rose' : ''}">${mDef.toLocaleString('fa-IR')}</td>
+                        <td class="mono">${Math.max(0, mPos - mDef).toLocaleString('fa-IR')}</td>
+                        <td class="mono">${mPos > 0 ? (((mPos - mDef) / mPos) * 100).toFixed(1) : '0.0'}%</td>
+                        <td colspan="2"></td>
+                        <td class="mono">${Math.round(mDaily).toLocaleString('fa-IR')}</td>
+                        <td class="mono">${Math.round(mPeriod).toLocaleString('fa-IR')}</td>
+                    </tr>`
+                    : '';
+
+                return yarnRowsHtml + mSubRow;
+            }).join('');
+
+            summaryDailyKg += lineDailyKg;
+            summaryPeriodKg += linePeriodKg;
+            summaryPositions += linePositions;
+            summaryDefective += lineDefective;
+            const lineEff = linePositions > 0 ? (((linePositions - lineDefective) / linePositions) * 100).toFixed(1) : '100.0';
+
+            return `
+                <section class="line-section">
+                    <div class="line-header">
+                        <div>
+                            <span class="line-badge">خط تولید / گروه کالایی: ${escapeHtml(grp.groupName)}</span>
+                            <span class="line-meta">بازه پیش‌فرض خط: ${lineEffDays.toLocaleString('fa-IR')} روز | پوزیشن سالم: ${Math.max(0, linePositions - lineDefective).toLocaleString('fa-IR')} از ${linePositions.toLocaleString('fa-IR')} (بازدهی ${lineEff}%)</span>
+                        </div>
+                        <div class="line-totals">
+                            روزانه: <strong>${Math.round(lineDailyKg).toLocaleString('fa-IR')} kg</strong> &nbsp;|&nbsp;
+                            دوره: <strong>${Math.round(linePeriodKg).toLocaleString('fa-IR')} kg</strong>
+                        </div>
+                    </div>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th style="width:28px">#</th>
+                                <th style="width:140px">دستگاه</th>
+                                <th>نام نخ / کالا</th>
+                                <th style="width:52px">نمره (D)</th>
+                                <th style="width:56px">پوزیشن</th>
+                                <th style="width:52px">معیوب</th>
+                                <th style="width:52px">سالم</th>
+                                <th style="width:58px">بازدهی</th>
+                                <th style="width:58px">سرعت</th>
+                                <th style="width:56px">بازه</th>
+                                <th style="width:74px">روزانه (kg)</th>
+                                <th style="width:82px">دوره (kg)</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${rowsHtml}
+                        </tbody>
+                    </table>
+                </section>
+            `;
+        }).join('');
+
+        const overallEff = summaryPositions > 0 ? (((summaryPositions - summaryDefective) / summaryPositions) * 100).toFixed(2) : '100.00';
+        const itemsSummaryRows = Array.from(itemRollup.values())
+            .sort((a, b) => b.periodKg - a.periodKg)
+            .map((it, i) => `
+                <tr>
+                    <td class="mono">${i + 1}</td>
+                    <td class="text-right"><strong>${escapeHtml(it.name)}</strong></td>
+                    <td class="mono">${it.pos.toLocaleString('fa-IR')}</td>
+                    <td class="mono ${it.def > 0 ? 'text-rose' : ''}">${it.def.toLocaleString('fa-IR')}</td>
+                    <td class="mono">${Math.max(0, it.pos - it.def).toLocaleString('fa-IR')}</td>
+                    <td class="mono">${Math.round(it.dailyKg).toLocaleString('fa-IR')}</td>
+                    <td class="mono"><strong>${Math.round(it.periodKg).toLocaleString('fa-IR')}</strong></td>
+                </tr>
+            `).join('');
+
+        const dateRangeText = dateFrom ? (dateTo && dateTo !== dateFrom ? `${dateFrom} تا ${dateTo}` : dateFrom) : 'بازه فعال سیستم';
+        const html = `<!DOCTYPE html>
+<html dir="rtl" lang="fa">
+<head>
+<meta charset="utf-8" />
+<title>${escapeHtml(scopeTitle)}</title>
+<style>
+    @page { size: A4 landscape; margin: 7mm 8mm; }
+    * { box-sizing: border-box; }
+    body {
+        font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+        direction: rtl;
+        color: #0f172a;
+        background: #ffffff;
+        margin: 0;
+        padding: 8px;
+        font-size: 10px;
+        line-height: 1.45;
+    }
+    .doc-header {
+        background: linear-gradient(135deg, #0f172a, #1e1b4b);
+        color: #ffffff;
+        padding: 12px 16px;
+        border-radius: 10px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 10px;
+    }
+    .doc-title { font-size: 14px; font-weight: 900; margin: 0 0 3px 0; }
+    .doc-sub { font-size: 10px; color: #cbd5e1; margin: 0; }
+    .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(5, 1fr);
+        gap: 8px;
+        margin-bottom: 12px;
+    }
+    .kpi-card {
+        border: 1px solid #cbd5e1;
+        background: #f8fafc;
+        border-radius: 8px;
+        padding: 7px 10px;
+    }
+    .kpi-label { font-size: 9px; color: #475569; font-weight: 700; display: block; }
+    .kpi-val { font-size: 13px; font-weight: 900; color: #0f172a; margin-top: 2px; display: block; }
+    .line-section { margin-bottom: 12px; page-break-inside: avoid; }
+    .line-header {
+        background: #eff6ff;
+        border: 1px solid #bfdbfe;
+        border-radius: 7px 7px 0 0;
+        padding: 6px 10px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 6px;
+    }
+    .line-badge { font-weight: 900; font-size: 11px; color: #1e3a8a; }
+    .line-meta { font-size: 9.5px; color: #475569; margin-right: 10px; }
+    .line-totals { font-size: 10.5px; color: #065f46; }
+    table { width: 100%; border-collapse: collapse; margin-bottom: 4px; }
+    th, td { border: 1px solid #cbd5e1; padding: 4px 5px; text-align: center; vertical-align: middle; }
+    th { background: #f1f5f9; font-weight: 900; color: #1e293b; font-size: 9.5px; }
+    .machine-cell { background: #f8fafc; text-align: right; }
+    .code-badge { font-weight: 900; color: #1d4ed8; font-size: 10px; }
+    .machine-name { font-weight: 700; font-size: 9.5px; color: #0f172a; }
+    .meta { font-size: 8.5px; color: #64748b; margin-top: 2px; }
+    .machine-subtotal td { background: #ecfdf5; font-weight: 800; color: #065f46; font-size: 9.5px; }
+    .inactive-row { opacity: 0.5; background: #f1f5f9; }
+    .badge-off { color: #b91c1c; font-size: 8.5px; }
+    .text-right { text-align: right; }
+    .mono { font-family: Tahoma, Arial, sans-serif; direction: ltr; unicode-bidi: embed; }
+    .text-rose { color: #be123c; font-weight: 800; }
+    .text-emerald { color: #047857; }
+    .text-indigo { color: #3730a3; }
+    .items-summary { margin-top: 10px; page-break-inside: avoid; }
+    .items-summary h4 { margin: 0 0 6px 0; font-size: 11px; font-weight: 900; color: #0f172a; }
+</style>
+</head>
+<body>
+    <div class="doc-header">
+        <div>
+            <h1 class="doc-title">${escapeHtml(scopeTitle)}</h1>
+            <p class="doc-sub">تاریخ / دوره مبنا: ${escapeHtml(dateRangeText)} | بازه پیش‌فرض کارخانه: ${planDays.toLocaleString('fa-IR')} روز | فرمول ظرفیت: (نمره × ۶۰ × ۲۴ × پوزیشن × سرعت) ÷ ۹٬۰۰۰٬۰۰۰ × بازدهی</p>
+        </div>
+        <div style="text-align:left; font-size:9.5px; color:#e2e8f0">
+            <div>تعداد دستگاه فعال: <strong>${summaryMachines.toLocaleString('fa-IR')}</strong></div>
+            <div>بازدهی کلی پوزیشن‌ها: <strong>${overallEff}%</strong></div>
+        </div>
+    </div>
+
+    <div class="kpi-grid">
+        <div class="kpi-card">
+            <span class="kpi-label">تولید ایده‌آل روزانه (محدوده گزارش)</span>
+            <span class="kpi-val text-emerald">${Math.round(summaryDailyKg).toLocaleString('fa-IR')} kg</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">تولید ایده‌آل کل دوره</span>
+            <span class="kpi-val text-indigo">${Math.round(summaryPeriodKg).toLocaleString('fa-IR')} kg</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">پوزیشن تخصیص‌یافته / سالم</span>
+            <span class="kpi-val">${Math.max(0, summaryPositions - summaryDefective).toLocaleString('fa-IR')} از ${summaryPositions.toLocaleString('fa-IR')}</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">جمع پوزیشن معیوب</span>
+            <span class="kpi-val text-rose">${summaryDefective.toLocaleString('fa-IR')} پوزیشن</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">بازدهی خودکار محاسبه‌شده</span>
+            <span class="kpi-val">${overallEff}%</span>
+        </div>
+    </div>
+
+    ${sectionsHtml}
+
+    ${itemRollup.size > 0 ? `
+        <div class="items-summary">
+            <h4>خلاصه برنامه تولید به تفکیک هر نخ / کالا</h4>
+            <table>
+                <thead>
+                    <tr>
+                        <th style="width:32px">#</th>
+                        <th>نام نخ / کالا</th>
+                        <th style="width:85px">پوزیشن کل</th>
+                        <th style="width:85px">پوزیشن معیوب</th>
+                        <th style="width:85px">پوزیشن سالم</th>
+                        <th style="width:105px">ایده‌آل روزانه (kg)</th>
+                        <th style="width:115px">ایده‌آل کل دوره (kg)</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    ${itemsSummaryRows}
+                </tbody>
+            </table>
+        </div>
+    ` : ''}
+</body>
+</html>`;
+
+        const safeSlug = fileSlug.replace(/[\\/:*?"<>|\s]+/g, '_');
+        const filename = `Production_Plan_${safeSlug}_${(dateFrom || 'Active').replace(/[\\/]/g, '-')}.pdf`;
+        const caption =
+            `📋 ${scopeTitle}\n` +
+            `🗓 دوره گزارش: ${dateRangeText} (پیش‌فرض ${planDays.toLocaleString('fa-IR')} روز)\n` +
+            `⚙️ دستگاه‌های فعال: ${summaryMachines.toLocaleString('fa-IR')} دستگاه\n` +
+            `🧩 پوزیشن سالم / کل: ${Math.max(0, summaryPositions - summaryDefective).toLocaleString('fa-IR')} از ${summaryPositions.toLocaleString('fa-IR')} (معیوب: ${summaryDefective.toLocaleString('fa-IR')})\n` +
+            `📈 بازدهی مؤثر: ${overallEff}%\n` +
+            `🎯 ظرفیت ایده‌آل روزانه: ${Math.round(summaryDailyKg).toLocaleString('fa-IR')} kg\n` +
+            `🏭 ظرفیت ایده‌آل کل دوره: ${Math.round(summaryPeriodKg).toLocaleString('fa-IR')} kg`;
+
+        return { scope, scopeTitle, html, filename, caption };
+    };
+
+    const handleDownloadPlanPdf = async (
+        overrideScope?: 'factory' | 'line' | 'machine',
+        overrideMachineKey?: string
+    ) => {
+        setIsExportingPdf(true);
+        try {
+            const payload = buildPlanReportPayload(overrideScope, overrideMachineKey);
+            await exportReportHtmlSmart(payload.html, payload.filename, 'landscape');
+        } catch (err: any) {
+            toast.error('خطا در تولید فایل PDF: ' + (err?.message || 'نامشخص'));
+        } finally {
+            setIsExportingPdf(false);
+        }
+    };
+
+    const handleSendPlanToBot = async (
+        overrideScope?: 'factory' | 'line' | 'machine',
+        overrideMachineKey?: string
+    ) => {
+        setIsSendingBot(true);
+        const loadingToast = toast.loading('در حال تولید PDF و ارسال به گروه آمار تولید...');
+        try {
+            const payload = buildPlanReportPayload(overrideScope, overrideMachineKey);
+            const blob = await generatePdfFromHtml(payload.html, payload.filename, { orientation: 'landscape' });
+            if (!blob) {
+                throw new Error('تولید فایل PDF با خطا مواجه شد.');
+            }
+            const pdfBase64 = await blobToBase64(blob);
+            const res = await fetch(getEffectiveApiUrl('/api/sayan/production-plan/send-bot'), {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    scope: payload.scope,
+                    title: payload.scopeTitle,
+                    caption: payload.caption,
+                    filename: payload.filename,
+                    pdfBase64,
+                    selectedPlatforms: ['telegram', 'bale', 'whatsapp']
+                })
+            });
+            const data = await res.json();
+            if (data.success) {
+                toast.success(data.message || 'گزارش پلن تولید با موفقیت به گروه آمار تولید ارسال شد ✓', { id: loadingToast, duration: 5000 });
+            } else {
+                toast.error(data.error || 'خطا در ارسال به ربات', { id: loadingToast, duration: 5000 });
+            }
+        } catch (err: any) {
+            toast.error('خطا در ارسال پلن به ربات: ' + (err?.message || 'نامشخص'), { id: loadingToast });
+        } finally {
+            setIsSendingBot(false);
+        }
+    };
+
+    const currentGroupStats = overallPlanStats.groupBreakdown[currentGroup?.groupName || ''];
+    const currentGroupEffDays = resolveEffectivePlanDays(currentGroup?.daysCount, planDays);
+
     return (
         <div className={`space-y-4 ${className}`} dir="rtl">
+            {/* Autocomplete suggestions from Sayan real product names */}
+            {availableItems && availableItems.length > 0 && (
+                <datalist id="sayan-yarn-items-list">
+                    {availableItems.slice(0, 200).map((itemName, idx) => (
+                        <option key={idx} value={itemName} />
+                    ))}
+                </datalist>
+            )}
+
             {/* Top Concept & Formula Banner */}
             <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-blue-950 text-white rounded-2xl p-4 sm:p-5 border border-indigo-500/30 shadow-md">
                 <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                     <div className="space-y-1.5">
                         <div className="flex items-center gap-2">
-                            <div className="p-2 bg-indigo-500/20 border border-indigo-400/40 rounded-xl text-indigo-300">
+                            <div className="p-2 bg-indigo-500/20 border border-indigo-400/40 rounded-xl text-indigo-300 shrink-0">
                                 <Cpu size={22} className="animate-pulse" />
                             </div>
                             <div>
-                                <h3 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
+                                <h3 className="text-sm sm:text-lg font-black text-white flex flex-wrap items-center gap-2">
                                     پلن و ظرفیت‌سنجی مهندسی ماشین‌آلات تولید (Production Plan)
                                     <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-400 text-slate-950 font-black">
                                         فرمول ۹٬۰۰۰٬۰۰۰
                                     </span>
                                 </h3>
                                 <p className="text-xs text-indigo-200/90 leading-relaxed font-medium">
-                                    تعریف مستقل دستگاه‌های هر گروه کالایی (DTY، کش، POY، اسپاندکس و...) و محاسبه دقیق ظرفیت ایده‌آل خطوط
+                                    تعریف چند نخی روی هر دستگاه، ثبت پوزیشن معیوب با محاسبه خودکار بازدهی و تعیین بازه تولید در سطوح کارخانه، خط، دستگاه و کالا
                                 </p>
                             </div>
                         </div>
 
-                        {/* Visual Formula Display */}
                         <div className="mt-2.5 inline-flex flex-wrap items-center gap-1.5 bg-black/40 border border-white/10 px-3 py-1.5 rounded-xl text-[11px] font-mono text-amber-300">
-                            <span className="text-slate-300 font-sans font-bold">فرمول هر دستگاه (kg/روز):</span>
+                            <span className="text-slate-300 font-sans font-bold">فرمول هر نخ (kg/روز):</span>
                             <span>(نمره نخ × ۶۰ × ۲۴ × پوزیشن × سرعت) ÷ ۹٬۰۰۰٬۰۰۰</span>
-                            <span className="text-emerald-400 text-[10px] mr-1">× ضریب بازدهی</span>
+                            <span className="text-emerald-400 text-[10px] mr-1">× بازدهی خودکار (سالم ÷ کل)</span>
                         </div>
                     </div>
 
-                    {/* Scope Selector & Quick Days Configuration */}
+                    {/* Global Plan Horizon Controls */}
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 shrink-0 bg-white/5 p-2.5 rounded-xl border border-white/10">
                         <div className="flex items-center gap-1.5">
                             <Calendar size={15} className="text-indigo-300" />
-                            <span className="text-xs font-bold text-slate-200">مبنای دوره محاسباتی:</span>
+                            <span className="text-xs font-bold text-slate-200">بازه پیش‌فرض کارخانه:</span>
                         </div>
 
-                        <div className="flex items-center gap-1 bg-black/40 p-1 rounded-lg border border-white/10">
+                        <div className="flex flex-wrap items-center gap-1 bg-black/40 p-1 rounded-lg border border-white/10">
                             <button
                                 type="button"
                                 onClick={() => { setPlanScope('daily'); setPlanDays(1); }}
@@ -385,7 +1193,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1.5 mr-1">
-                            <span className="text-xs text-slate-300 font-bold">تعداد روز:</span>
+                            <span className="text-xs text-slate-300 font-bold">روز:</span>
                             <input
                                 type="number"
                                 min="1"
@@ -399,15 +1207,33 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                 </div>
 
                 {/* Overall Capacity Summary Cards */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mt-4 pt-3 border-t border-white/10">
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 mt-4 pt-3 border-t border-white/10">
                     <div className="bg-white/10 rounded-xl p-2.5 border border-white/10">
-                        <span className="text-[11px] text-slate-300 block font-medium">تعداد کل دستگاه‌های فعال</span>
+                        <span className="text-[11px] text-slate-300 block font-medium">دستگاه‌های فعال</span>
                         <div className="flex items-baseline gap-1 mt-1">
                             <span className="text-base sm:text-lg font-black font-mono text-white">
                                 {overallPlanStats.activeMachinesCount}
                             </span>
                             <span className="text-[10px] text-slate-400">از {overallPlanStats.totalMachinesCount} دستگاه</span>
                         </div>
+                    </div>
+
+                    <div className="bg-white/10 rounded-xl p-2.5 border border-white/10">
+                        <span className="text-[11px] text-slate-300 block font-medium">پوزیشن سالم / معیوب</span>
+                        <div className="flex items-baseline gap-1.5 mt-1">
+                            <span className="text-sm sm:text-base font-black font-mono text-sky-300">
+                                {Math.max(0, overallPlanStats.totalPositions - overallPlanStats.totalDefectivePositions).toLocaleString('fa-IR')}
+                            </span>
+                            <span className="text-[10px] text-slate-400">از {overallPlanStats.totalPositions.toLocaleString('fa-IR')}</span>
+                            {overallPlanStats.totalDefectivePositions > 0 && (
+                                <span className="text-[10px] font-bold text-rose-300">
+                                    ({overallPlanStats.totalDefectivePositions.toLocaleString('fa-IR')} معیوب)
+                                </span>
+                            )}
+                        </div>
+                        <span className="text-[10px] text-emerald-300 font-mono font-bold block mt-0.5">
+                            بازدهی کل: {overallPlanStats.factoryAvgEff.toFixed(1)}%
+                        </span>
                     </div>
 
                     <div className="bg-white/10 rounded-xl p-2.5 border border-white/10">
@@ -421,7 +1247,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                     </div>
 
                     <div className="bg-white/10 rounded-xl p-2.5 border border-white/10">
-                        <span className="text-[11px] text-slate-300 block font-medium">تولید ایده‌آل دوره ({planDays} روزه)</span>
+                        <span className="text-[11px] text-slate-300 block font-medium">تولید ایده‌آل دوره کل کارخانه</span>
                         <div className="flex items-baseline gap-1 mt-1">
                             <span className="text-base sm:text-lg font-black font-mono text-amber-300">
                                 {Math.round(overallPlanStats.totalPeriodKg).toLocaleString('fa-IR')}
@@ -430,19 +1256,19 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                         </div>
                     </div>
 
-                    <div className="bg-gradient-to-r from-emerald-950/80 to-teal-950/80 rounded-xl p-2.5 border border-emerald-500/30 flex items-center justify-between">
+                    <div className="col-span-2 sm:col-span-1 bg-gradient-to-r from-emerald-950/80 to-teal-950/80 rounded-xl p-2.5 border border-emerald-500/30 flex items-center justify-between">
                         <div>
                             <span className="text-[11px] text-emerald-300 block font-medium">خط جاری: {currentGroup?.groupName}</span>
                             <span className="text-sm sm:text-base font-black font-mono text-white mt-0.5 block">
-                                {Math.round(overallPlanStats.groupBreakdown[currentGroup?.groupName]?.periodKg || 0).toLocaleString('fa-IR')} kg
+                                {Math.round(currentGroupStats?.periodKg || 0).toLocaleString('fa-IR')} kg
                             </span>
                         </div>
-                        <CheckCircle2 size={24} className="text-emerald-400 shrink-0" />
+                        <CheckCircle2 size={22} className="text-emerald-400 shrink-0" />
                     </div>
                 </div>
             </div>
 
-            {/* Line Groups Tabs (DTY, POY, Rubber, Spandex, etc.) */}
+            {/* Line Groups & Save Controls */}
             <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-slate-200 dark:border-zinc-800 p-3 sm:p-4 shadow-sm space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-zinc-800 pb-3">
                     <div className="flex items-center gap-2 overflow-x-auto py-1 max-w-full custom-scrollbar">
@@ -451,7 +1277,6 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                         </span>
                         {lineGroups.map((grp, idx) => {
                             const isSelected = idx === selectedGroupIndex;
-                            const stats = overallPlanStats.groupBreakdown[grp.groupName];
                             return (
                                 <button
                                     key={idx}
@@ -473,7 +1298,6 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                             );
                         })}
 
-                        {/* Add Group Button */}
                         <button
                             type="button"
                             onClick={() => setShowAddGroupModal(true)}
@@ -485,8 +1309,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                         </button>
                     </div>
 
-                    {/* Action buttons: Save Plan & Sync with Ideal Targets */}
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <button
                             type="button"
                             onClick={() => handleSavePlan(false)}
@@ -510,26 +1333,41 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                     </div>
                 </div>
 
-                {/* Selected Group Header & Machines Controls */}
+                {/* Selected Line Group Header & Line-Level Horizon */}
                 {currentGroup && (
                     <div className="space-y-3">
-                        <div className="flex flex-col sm:flex-row sm:items-center justify-between bg-slate-50 dark:bg-zinc-800/60 p-3 rounded-xl border border-slate-200 dark:border-zinc-700 gap-2">
-                            <div className="flex items-center gap-2">
-                                <span className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-ping" />
+                        <div className="flex flex-col lg:flex-row lg:items-center justify-between bg-slate-50 dark:bg-zinc-800/60 p-3 rounded-xl border border-slate-200 dark:border-zinc-700 gap-3">
+                            <div className="flex flex-wrap items-center gap-2">
+                                <span className="w-2.5 h-2.5 rounded-full bg-blue-500 animate-ping shrink-0" />
                                 <h4 className="text-sm font-black text-slate-800 dark:text-slate-100">
-                                    لیست دستگاه‌های خط: <span className="text-blue-600 dark:text-blue-400 font-black">{currentGroup.groupName}</span>
+                                    دستگاه‌های خط: <span className="text-blue-600 dark:text-blue-400 font-black">{currentGroup.groupName}</span>
                                 </h4>
                                 <span className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                                    ({currentGroup.machines?.length || 0} دستگاه تعریف شده)
+                                    ({currentGroup.machines?.length || 0} دستگاه | بازدهی خط: {currentGroupStats?.avgEfficiencyPct?.toFixed(1) || '100.0'}%)
                                 </span>
                             </div>
 
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                                {/* Line-Level Production Horizon */}
+                                <div className="flex items-center gap-1.5 bg-white dark:bg-zinc-900 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800">
+                                    <Calendar size={13} className="text-indigo-600 dark:text-indigo-400" />
+                                    <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">بازه تولید این خط (روز):</span>
+                                    <input
+                                        type="number"
+                                        min="1"
+                                        max="365"
+                                        value={currentGroup.daysCount ?? ''}
+                                        onChange={(e) => handleUpdateGroupDays(selectedGroupIndex, e.target.value)}
+                                        placeholder={`${planDays}`}
+                                        title="در صورت خالی بودن، از بازه پیش‌فرض کارخانه ارث‌بری می‌شود"
+                                        className="w-16 text-center bg-slate-50 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-600 rounded px-1.5 py-0.5 font-mono text-xs font-black text-indigo-700 dark:text-indigo-300 outline-none focus:ring-1 focus:ring-indigo-500"
+                                    />
+                                </div>
+
                                 <div className="text-xs font-bold text-slate-700 dark:text-slate-300 bg-white dark:bg-zinc-900 px-3 py-1 rounded-lg border border-slate-200 dark:border-zinc-700">
-                                    تولید ایده‌آل این خط ({planDays} روزه):{' '}
+                                    ایده‌آل خط ({currentGroupEffDays} روز):{' '}
                                     <strong className="text-emerald-600 dark:text-emerald-400 font-mono font-black text-sm">
-                                        {Math.round(overallPlanStats.groupBreakdown[currentGroup.groupName]?.periodKg || 0).toLocaleString('fa-IR')}{' '}
-                                        kg
+                                        {Math.round(currentGroupStats?.periodKg || 0).toLocaleString('fa-IR')} kg
                                     </strong>
                                 </div>
 
@@ -546,7 +1384,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                                     <button
                                         type="button"
                                         onClick={() => handleDeleteGroup(selectedGroupIndex)}
-                                        className="text-rose-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1.5 rounded-lg transition-all"
+                                        className="text-rose-500 hover:text-rose-700 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-1.5 rounded-lg transition-all cursor-pointer"
                                         title="حذف کل این خط تولید"
                                     >
                                         <Trash2 size={15} />
@@ -555,204 +1393,537 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                             </div>
                         </div>
 
-                        {/* Machines Table with Live Editable Parameter Inputs */}
-                        <div className="border border-slate-200 dark:border-zinc-700 rounded-xl overflow-hidden shadow-xs">
-                            <div className="overflow-x-auto">
-                                <table className="w-full text-center text-xs border-collapse">
-                                    <thead>
-                                        <tr className="bg-slate-100 dark:bg-zinc-800 text-slate-800 dark:text-slate-200 font-black border-b border-slate-200 dark:border-zinc-700">
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-12">ردیف</th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-24">کد / شماره</th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 text-right min-w-[160px]">نام / عنوان دستگاه</th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-28 bg-amber-50/70 dark:bg-amber-950/30 text-amber-950 dark:text-amber-300">
-                                                نمره نخ (Denier)
-                                            </th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-28 bg-blue-50/70 dark:bg-blue-950/30 text-blue-950 dark:text-blue-300">
-                                                تعداد پوزیشن
-                                            </th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-32 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-950 dark:text-indigo-300">
-                                                سرعت (متر/دقیقه)
-                                            </th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-20">بازدهی (%)</th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-28 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-300 font-black">
-                                                ایده‌آل روزانه (kg)
-                                            </th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-32 bg-emerald-100/70 dark:bg-emerald-950/70 text-emerald-950 dark:text-emerald-200 font-black">
-                                                ایده‌آل دوره ({planDays} روز)
-                                            </th>
-                                            <th className="p-2.5 border-r border-slate-200 dark:border-zinc-700 w-20">وضعیت</th>
-                                            <th className="p-2.5 w-16">عملیات</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody className="divide-y divide-slate-200 dark:divide-zinc-700 text-slate-800 dark:text-slate-200 font-medium">
-                                        {(!currentGroup.machines || currentGroup.machines.length === 0) ? (
-                                            <tr>
-                                                <td colSpan={11} className="py-8 text-center text-slate-400">
-                                                    هیچ دستگاهی برای این خط ثبت نشده است. روی دکمه «افزودن دستگاه» کلیک کنید.
-                                                </td>
-                                            </tr>
-                                        ) : (
-                                            currentGroup.machines.map((m, mIdx) => {
-                                                const dailyKg = calculateMachineDailyCapacity(m);
-                                                const periodKg = dailyKg * planDays;
-
-                                                return (
-                                                    <tr
-                                                        key={m.id || mIdx}
-                                                        className={`transition-colors ${m.active === false ? 'opacity-50 bg-slate-100 dark:bg-zinc-800/40' : (mIdx % 2 === 0 ? 'bg-white dark:bg-zinc-900' : 'bg-slate-50/50 dark:bg-zinc-900/60')}`}
-                                                    >
-                                                        {/* Index */}
-                                                        <td className="p-2 border-r border-slate-200 dark:border-zinc-700 font-mono text-xs">
-                                                            {mIdx + 1}
-                                                        </td>
-
-                                                        {/* Code / Number */}
-                                                        <td className="p-1 border-r border-slate-200 dark:border-zinc-700">
-                                                            <input
-                                                                type="text"
-                                                                value={m.code || ''}
-                                                                onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'code', e.target.value)}
-                                                                className="w-full text-center bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-600 rounded px-1.5 py-1 font-mono font-bold text-xs text-blue-900 dark:text-blue-300 focus:ring-1 focus:ring-blue-500 outline-none"
-                                                                placeholder="M-01"
-                                                            />
-                                                        </td>
-
-                                                        {/* Name / Description */}
-                                                        <td className="p-1 border-r border-slate-200 dark:border-zinc-700 text-right">
-                                                            <input
-                                                                type="text"
-                                                                value={m.name || ''}
-                                                                onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'name', e.target.value)}
-                                                                className="w-full text-right bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-600 rounded px-2 py-1 font-bold text-xs text-slate-800 dark:text-slate-100 focus:ring-1 focus:ring-blue-500 outline-none"
-                                                                placeholder="نام یا مدل دستگاه..."
-                                                            />
-                                                        </td>
-
-                                                        {/* Yarn Count (Denier) */}
-                                                        <td className="p-1 border-r border-slate-200 dark:border-zinc-700 bg-amber-50/30 dark:bg-amber-950/20">
-                                                            <input
-                                                                type="number"
-                                                                step="1"
-                                                                min="1"
-                                                                value={m.yarnCount ?? ''}
-                                                                onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'yarnCount', parseFloat(e.target.value) || 0)}
-                                                                className="w-full text-center bg-white dark:bg-zinc-800 border border-amber-300 dark:border-amber-700 rounded px-1.5 py-1 font-mono font-black text-xs text-amber-950 dark:text-amber-300 focus:ring-1 focus:ring-amber-500 outline-none"
-                                                                placeholder="150"
-                                                                title="نمره نخ بر حسب دنییر"
-                                                            />
-                                                        </td>
-
-                                                        {/* Positions Count */}
-                                                        <td className="p-1 border-r border-slate-200 dark:border-zinc-700 bg-blue-50/30 dark:bg-blue-950/20">
-                                                            <input
-                                                                type="number"
-                                                                step="1"
-                                                                min="1"
-                                                                value={m.positionsCount ?? ''}
-                                                                onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'positionsCount', parseInt(e.target.value, 10) || 0)}
-                                                                className="w-full text-center bg-white dark:bg-zinc-800 border border-blue-300 dark:border-blue-700 rounded px-1.5 py-1 font-mono font-black text-xs text-blue-950 dark:text-blue-300 focus:ring-1 focus:ring-blue-500 outline-none"
-                                                                placeholder="240"
-                                                                title="تعداد پوزیشن فعال دستگاه"
-                                                            />
-                                                        </td>
-
-                                                        {/* Speed (mpm) */}
-                                                        <td className="p-1 border-r border-slate-200 dark:border-zinc-700 bg-indigo-50/30 dark:bg-indigo-950/20">
-                                                            <input
-                                                                type="number"
-                                                                step="10"
-                                                                min="1"
-                                                                value={m.speedMpm ?? ''}
-                                                                onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'speedMpm', parseFloat(e.target.value) || 0)}
-                                                                className="w-full text-center bg-white dark:bg-zinc-800 border border-indigo-300 dark:border-indigo-700 rounded px-1.5 py-1 font-mono font-black text-xs text-indigo-950 dark:text-indigo-300 focus:ring-1 focus:ring-indigo-500 outline-none"
-                                                                placeholder="800"
-                                                                title="سرعت دستگاه بر حسب متر بر دقیقه"
-                                                            />
-                                                        </td>
-
-                                                        {/* Efficiency (%) */}
-                                                        <td className="p-1 border-r border-slate-200 dark:border-zinc-700">
-                                                            <input
-                                                                type="number"
-                                                                step="1"
-                                                                min="10"
-                                                                max="100"
-                                                                value={m.efficiencyPct ?? 100}
-                                                                onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'efficiencyPct', parseFloat(e.target.value) || 100)}
-                                                                className="w-full text-center bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-600 rounded px-1 py-1 font-mono text-xs font-bold text-slate-700 dark:text-slate-300 focus:ring-1 focus:ring-blue-500 outline-none"
-                                                                placeholder="100"
-                                                                title="ضریب راندمان یا بازدهی کاری دستگاه (درصد)"
-                                                            />
-                                                        </td>
-
-                                                        {/* Daily Calculated Ideal (kg) */}
-                                                        <td
-                                                            className="p-2 border-r border-slate-200 dark:border-zinc-700 font-mono font-black text-xs bg-emerald-50/60 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 cursor-help"
-                                                            title={dailyKg > 0 ? `محاسبه روزانه:\n(${m.yarnCount || 0} × 60 × 24 × ${m.positionsCount || 0} × ${m.speedMpm || 0}) ÷ 9,000,000\n= ${dailyKg.toFixed(1)} کیلوگرم در روز` : 'اطلاعات دستگاه را وارد کنید'}
-                                                        >
-                                                            {dailyKg > 0 ? Math.round(dailyKg).toLocaleString('fa-IR') : '۰'}
-                                                        </td>
-
-                                                        {/* Period Calculated Ideal (kg) */}
-                                                        <td
-                                                            className="p-2 border-r border-slate-200 dark:border-zinc-700 font-mono font-black text-xs bg-emerald-100/50 dark:bg-emerald-950/50 text-emerald-950 dark:text-emerald-200 cursor-help"
-                                                            title={periodKg > 0 ? `محاسبه دوره (${planDays} روزه):\n${dailyKg.toFixed(1)} kg/روز × ${planDays} روز\n= ${Math.round(periodKg).toLocaleString('fa-IR')} کیلوگرم` : '۰'}
-                                                        >
-                                                            {periodKg > 0 ? Math.round(periodKg).toLocaleString('fa-IR') : '۰'}
-                                                        </td>
-
-                                                        {/* Active / Inactive Checkbox */}
-                                                        <td className="p-2 border-r border-slate-200 dark:border-zinc-700">
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => handleUpdateMachine(selectedGroupIndex, m.id, 'active', m.active === false ? true : false)}
-                                                                className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer transition-all ${
-                                                                    m.active !== false
-                                                                        ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300'
-                                                                        : 'bg-slate-200 dark:bg-zinc-700 text-slate-600 dark:text-slate-400 border border-slate-300'
-                                                                }`}
-                                                            >
-                                                                {m.active !== false ? 'فعال' : 'خاموش'}
-                                                            </button>
-                                                        </td>
-
-                                                        {/* Action Delete */}
-                                                        <td className="p-1.5 text-center">
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => handleDeleteMachine(selectedGroupIndex, m.id)}
-                                                                className="text-rose-500 hover:text-rose-700 p-1 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded transition-all cursor-pointer"
-                                                                title="حذف این دستگاه"
-                                                            >
-                                                                <Trash2 size={14} />
-                                                            </button>
-                                                        </td>
-                                                    </tr>
-                                                );
-                                            })
-                                        )}
-                                    </tbody>
-                                    {/* Group Footer Summary */}
-                                    {currentGroup.machines && currentGroup.machines.length > 0 && (
-                                        <tfoot>
-                                            <tr className="bg-slate-100 dark:bg-zinc-800/90 font-black border-t-2 border-slate-300 dark:border-zinc-700">
-                                                <td colSpan={7} className="p-2.5 text-right pr-4 text-xs font-black text-slate-800 dark:text-slate-200">
-                                                    جمع کل ظرفیت ایده‌آل خط {currentGroup.groupName}:
-                                                </td>
-                                                <td className="p-2.5 font-mono text-xs text-emerald-900 dark:text-emerald-300 font-black bg-emerald-100/60 dark:bg-emerald-950/60">
-                                                    {Math.round(overallPlanStats.groupBreakdown[currentGroup.groupName]?.dailyKg || 0).toLocaleString('fa-IR')} kg
-                                                </td>
-                                                <td className="p-2.5 font-mono text-sm text-emerald-950 dark:text-emerald-200 font-black bg-emerald-200/60 dark:bg-emerald-900/60">
-                                                    {Math.round(overallPlanStats.groupBreakdown[currentGroup.groupName]?.periodKg || 0).toLocaleString('fa-IR')} kg
-                                                </td>
-                                                <td colSpan={2} className="p-2 text-[10px] text-slate-500 text-center font-medium">
-                                                    مبنای ستون ایده‌آل
-                                                </td>
-                                            </tr>
-                                        </tfoot>
-                                    )}
-                                </table>
+                        {/* Machines List with Multi-Yarn Rows per Machine */}
+                        {(!currentGroup.machines || currentGroup.machines.length === 0) ? (
+                            <div className="border border-dashed border-slate-300 dark:border-zinc-700 rounded-xl py-10 text-center text-slate-400 text-xs">
+                                هیچ دستگاهی برای این خط ثبت نشده است. روی دکمه «افزودن دستگاه» کلیک کنید.
                             </div>
+                        ) : (
+                            <div className="space-y-3">
+                                {currentGroup.machines.map((rawM, mIdx) => {
+                                    const m = normalizeProductionMachine(rawM);
+                                    const runs = m.yarnRuns || [];
+                                    const machineEffDays = resolveEffectivePlanDays(m.daysCount, currentGroup.daysCount, planDays);
+                                    const machineDailyKg = calculateMachineDailyCapacity(m);
+                                    const machinePeriodKg = calculateMachinePeriodCapacity(m, planDays, currentGroup.daysCount);
+
+                                    const activeRuns = runs.filter(r => r.active !== false);
+                                    const allocatedPos = activeRuns.reduce((s, r) => s + (Number(r.positionsCount) || 0), 0);
+                                    const totalDef = activeRuns.reduce((s, r) => s + Math.min(Number(r.positionsCount) || 0, Number(r.defectivePositions) || 0), 0);
+                                    const healthyPos = Math.max(0, allocatedPos - totalDef);
+                                    const machineEffPct = allocatedPos > 0 ? ((healthyPos / allocatedPos) * 100) : 0;
+                                    const totalPhysicalPos = Math.max(0, Number(m.positionsCount) || 0);
+                                    const isOverAllocated = totalPhysicalPos > 0 && allocatedPos > totalPhysicalPos;
+                                    const isUnderAllocated = totalPhysicalPos > 0 && allocatedPos < totalPhysicalPos;
+
+                                    return (
+                                        <div
+                                            key={m.id || mIdx}
+                                            className={`border rounded-xl overflow-hidden shadow-xs transition-all ${
+                                                m.active === false
+                                                    ? 'opacity-60 border-slate-300 dark:border-zinc-700 bg-slate-100/70 dark:bg-zinc-900/40'
+                                                    : 'border-slate-200 dark:border-zinc-700 bg-white dark:bg-zinc-900'
+                                            }`}
+                                        >
+                                            {/* Machine Header Bar */}
+                                            <div className="bg-slate-100/90 dark:bg-zinc-800/90 px-3 py-2.5 border-b border-slate-200 dark:border-zinc-700 flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
+                                                <div className="flex flex-wrap items-center gap-2">
+                                                    <span className="w-6 h-6 rounded-lg bg-blue-600 text-white text-xs font-mono font-black flex items-center justify-center shrink-0">
+                                                        {mIdx + 1}
+                                                    </span>
+
+                                                    <input
+                                                        type="text"
+                                                        value={m.code || ''}
+                                                        onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'code', e.target.value)}
+                                                        className="w-24 text-center bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-600 rounded-lg px-2 py-1 font-mono font-bold text-xs text-blue-900 dark:text-blue-300 focus:ring-1 focus:ring-blue-500 outline-none"
+                                                        placeholder="کد دستگاه"
+                                                        title="کد یا شماره دستگاه"
+                                                    />
+
+                                                    <input
+                                                        type="text"
+                                                        value={m.name || ''}
+                                                        onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'name', e.target.value)}
+                                                        className="min-w-[170px] flex-1 sm:flex-none text-right bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-600 rounded-lg px-2.5 py-1 font-bold text-xs text-slate-800 dark:text-slate-100 focus:ring-1 focus:ring-blue-500 outline-none"
+                                                        placeholder="نام یا مدل دستگاه..."
+                                                    />
+
+                                                    <div className="flex items-center gap-1 bg-white dark:bg-zinc-900 border border-blue-200 dark:border-blue-800 rounded-lg px-2 py-0.5">
+                                                        <span className="text-[10px] font-bold text-slate-600 dark:text-slate-300">کل پوزیشن:</span>
+                                                        <input
+                                                            type="number"
+                                                            min="1"
+                                                            value={m.positionsCount ?? ''}
+                                                            onChange={(e) => handleUpdateMachine(selectedGroupIndex, m.id, 'positionsCount', Math.max(0, parseInt(e.target.value, 10) || 0))}
+                                                            className="w-14 text-center font-mono font-black text-xs text-blue-900 dark:text-blue-300 bg-transparent outline-none"
+                                                            title="ظرفیت کل پوزیشن فیزیکی دستگاه"
+                                                        />
+                                                    </div>
+
+                                                    <div className="flex items-center gap-1 bg-white dark:bg-zinc-900 border border-indigo-200 dark:border-indigo-800 rounded-lg px-2 py-0.5">
+                                                        <span className="text-[10px] font-bold text-slate-600 dark:text-slate-300">بازه دستگاه (روز):</span>
+                                                        <input
+                                                            type="number"
+                                                            min="1"
+                                                            max="365"
+                                                            value={m.daysCount ?? ''}
+                                                            onChange={(e) => {
+                                                                const raw = e.target.value.trim();
+                                                                handleUpdateMachine(
+                                                                    selectedGroupIndex,
+                                                                    m.id,
+                                                                    'daysCount',
+                                                                    raw === '' ? undefined : Math.max(1, Math.min(365, parseInt(raw, 10) || 1))
+                                                                );
+                                                            }}
+                                                            placeholder={`${currentGroupEffDays}`}
+                                                            title={`در صورت خالی بودن، از بازه خط (${currentGroupEffDays} روز) ارث‌بری می‌شود`}
+                                                            className="w-12 text-center font-mono font-black text-xs text-indigo-700 dark:text-indigo-300 bg-transparent outline-none"
+                                                        />
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex flex-wrap items-center justify-between xl:justify-end gap-2">
+                                                    {/* Allocation & Auto-Efficiency Pill */}
+                                                    <div className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border flex items-center gap-1.5 ${
+                                                        isOverAllocated
+                                                            ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 text-rose-800 dark:text-rose-300'
+                                                            : isUnderAllocated
+                                                                ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 text-amber-800 dark:text-amber-300'
+                                                                : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 text-emerald-800 dark:text-emerald-300'
+                                                    }`}>
+                                                        <span>
+                                                            تخصیص: <strong className="font-mono">{allocatedPos}</strong> از <strong className="font-mono">{totalPhysicalPos}</strong>
+                                                        </span>
+                                                        <span className="opacity-50">|</span>
+                                                        <span>
+                                                            سالم: <strong className="font-mono">{healthyPos}</strong>
+                                                            {totalDef > 0 && <span className="text-rose-600 dark:text-rose-400 mr-1">({totalDef} معیوب)</span>}
+                                                        </span>
+                                                        <span className="opacity-50">|</span>
+                                                        <span className="font-mono font-black">{machineEffPct.toFixed(1)}%</span>
+                                                    </div>
+
+                                                    {/* Machine Ideal Badges */}
+                                                    <div className="flex items-center gap-1.5 bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 rounded-lg px-2.5 py-1 text-[11px]">
+                                                        <span className="text-slate-600 dark:text-slate-300">روزانه:</span>
+                                                        <strong className="font-mono font-black text-emerald-700 dark:text-emerald-300">
+                                                            {Math.round(machineDailyKg).toLocaleString('fa-IR')} kg
+                                                        </strong>
+                                                        <span className="text-slate-400">|</span>
+                                                        <span className="text-slate-600 dark:text-slate-300">دوره:</span>
+                                                        <strong className="font-mono font-black text-indigo-700 dark:text-indigo-300">
+                                                            {Math.round(machinePeriodKg).toLocaleString('fa-IR')} kg
+                                                        </strong>
+                                                    </div>
+
+                                                    {/* Machine Quick Controls */}
+                                                    <div className="flex items-center gap-1.5">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleAddYarnRun(selectedGroupIndex, m.id)}
+                                                            className="bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] px-2.5 py-1 rounded-lg flex items-center gap-1 transition-all cursor-pointer shadow-xs"
+                                                            title="افزودن نوع نخ جدید به همین دستگاه برای تولید همزمان چند نخ"
+                                                        >
+                                                            <Plus size={13} />
+                                                            <span>افزودن نخ</span>
+                                                        </button>
+
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleDownloadPlanPdf('machine', `${selectedGroupIndex}::${m.id}`)}
+                                                            disabled={isExportingPdf}
+                                                            className="bg-white dark:bg-zinc-900 hover:bg-slate-200 dark:hover:bg-zinc-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-zinc-600 p-1.5 rounded-lg transition-all cursor-pointer"
+                                                            title="خروجی PDF تک‌دستگاه"
+                                                        >
+                                                            <FileText size={14} />
+                                                        </button>
+
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleSendPlanToBot('machine', `${selectedGroupIndex}::${m.id}`)}
+                                                            disabled={isSendingBot}
+                                                            className="bg-sky-600 hover:bg-sky-700 text-white p-1.5 rounded-lg transition-all cursor-pointer disabled:opacity-50"
+                                                            title="ارسال PDF همین دستگاه به گروه آمار تولید در بات"
+                                                        >
+                                                            <Send size={14} />
+                                                        </button>
+
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleUpdateMachine(selectedGroupIndex, m.id, 'active', m.active === false)}
+                                                            className={`px-2 py-1 rounded-lg text-[10px] font-bold cursor-pointer transition-all ${
+                                                                m.active !== false
+                                                                    ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300'
+                                                                    : 'bg-slate-200 dark:bg-zinc-700 text-slate-600 dark:text-slate-400 border border-slate-300'
+                                                            }`}
+                                                        >
+                                                            {m.active !== false ? 'فعال' : 'خاموش'}
+                                                        </button>
+
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleDeleteMachine(selectedGroupIndex, m.id)}
+                                                            className="text-rose-500 hover:text-rose-700 p-1.5 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-all cursor-pointer"
+                                                            title="حذف این دستگاه"
+                                                        >
+                                                            <Trash2 size={14} />
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            </div>
+
+                                            {/* Multi-Yarn Runs Table */}
+                                            <div className="overflow-x-auto">
+                                                <table className="w-full text-center text-xs border-collapse">
+                                                    <thead>
+                                                        <tr className="bg-slate-50 dark:bg-zinc-800/40 text-slate-700 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-zinc-700 text-[11px]">
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-10">نخ</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 text-right min-w-[175px]">نام نخ / کالا</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-24 bg-amber-50/60 dark:bg-amber-950/20">نمره (Denier)</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-24 bg-blue-50/60 dark:bg-blue-950/20">پوزیشن تخصیصی</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-24 bg-rose-50/70 dark:bg-rose-950/20 text-rose-900 dark:text-rose-300">پوزیشن معیوب</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-28">بازدهی خودکار (%)</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-24 bg-indigo-50/60 dark:bg-indigo-950/20">سرعت (m/min)</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-24">بازه کالا (روز)</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-28 bg-emerald-50/70 dark:bg-emerald-950/30">ایده‌آل روزانه (kg)</th>
+                                                            <th className="p-2 border-r border-slate-200 dark:border-zinc-700 w-32 bg-emerald-100/60 dark:bg-emerald-950/50">ایده‌آل دوره</th>
+                                                            <th className="p-2 w-24">وضعیت / حذف</th>
+                                                        </tr>
+                                                    </thead>
+                                                    <tbody className="divide-y divide-slate-200 dark:divide-zinc-700">
+                                                        {runs.map((run, rIdx) => {
+                                                            const runEffDays = resolveEffectivePlanDays(run.daysCount, m.daysCount, currentGroup.daysCount, planDays);
+                                                            const effPct = calculateYarnRunEfficiencyPct(run);
+                                                            const runDailyKg = calculateYarnRunDailyCapacity(run);
+                                                            const runPeriodKg = runDailyKg * runEffDays;
+                                                            const healthyCount = Math.max(0, (Number(run.positionsCount) || 0) - Math.min(Number(run.positionsCount) || 0, Number(run.defectivePositions) || 0));
+
+                                                            return (
+                                                                <tr
+                                                                    key={run.id || rIdx}
+                                                                    className={run.active === false ? 'opacity-50 bg-slate-100 dark:bg-zinc-800/40' : 'hover:bg-slate-50/80 dark:hover:bg-zinc-800/30'}
+                                                                >
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700 font-mono text-[11px] font-bold text-slate-500">
+                                                                        #{rIdx + 1}
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700 text-right">
+                                                                        <input
+                                                                            type="text"
+                                                                            list={availableItems.length > 0 ? 'sayan-yarn-items-list' : undefined}
+                                                                            value={run.yarnName || ''}
+                                                                            onChange={(e) => handleUpdateYarnRun(selectedGroupIndex, m.id, run.id, 'yarnName', e.target.value)}
+                                                                            className="w-full text-right bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-600 rounded px-2 py-1 font-bold text-xs text-slate-800 dark:text-slate-100 focus:ring-1 focus:ring-blue-500 outline-none"
+                                                                            placeholder="نام نخ یا کالا..."
+                                                                        />
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700 bg-amber-50/20 dark:bg-amber-950/10">
+                                                                        <input
+                                                                            type="number"
+                                                                            min="1"
+                                                                            value={run.yarnCount ?? ''}
+                                                                            onChange={(e) => handleUpdateYarnRun(selectedGroupIndex, m.id, run.id, 'yarnCount', parseFloat(e.target.value) || 0)}
+                                                                            className="w-full text-center bg-white dark:bg-zinc-800 border border-amber-300 dark:border-amber-700 rounded px-1.5 py-1 font-mono font-black text-xs text-amber-950 dark:text-amber-300 outline-none focus:ring-1 focus:ring-amber-500"
+                                                                        />
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700 bg-blue-50/20 dark:bg-blue-950/10">
+                                                                        <input
+                                                                            type="number"
+                                                                            min="0"
+                                                                            value={run.positionsCount ?? ''}
+                                                                            onChange={(e) => handleUpdateYarnRun(selectedGroupIndex, m.id, run.id, 'positionsCount', Math.max(0, parseInt(e.target.value, 10) || 0))}
+                                                                            className="w-full text-center bg-white dark:bg-zinc-800 border border-blue-300 dark:border-blue-700 rounded px-1.5 py-1 font-mono font-black text-xs text-blue-950 dark:text-blue-300 outline-none focus:ring-1 focus:ring-blue-500"
+                                                                        />
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700 bg-rose-50/30 dark:bg-rose-950/10">
+                                                                        <input
+                                                                            type="number"
+                                                                            min="0"
+                                                                            max={run.positionsCount || 0}
+                                                                            value={run.defectivePositions ?? 0}
+                                                                            onChange={(e) => handleUpdateYarnRun(selectedGroupIndex, m.id, run.id, 'defectivePositions', Math.max(0, parseInt(e.target.value, 10) || 0))}
+                                                                            className="w-full text-center bg-white dark:bg-zinc-800 border border-rose-300 dark:border-rose-700 rounded px-1.5 py-1 font-mono font-black text-xs text-rose-800 dark:text-rose-300 outline-none focus:ring-1 focus:ring-rose-500"
+                                                                            title="تعداد پوزیشن خراب / از کار افتاده در این ردیف نخ"
+                                                                        />
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700">
+                                                                        <div className="flex items-center justify-center gap-1">
+                                                                            <input
+                                                                                type="number"
+                                                                                step="0.1"
+                                                                                min="0"
+                                                                                max="100"
+                                                                                value={effPct}
+                                                                                readOnly={!run.manualEfficiency}
+                                                                                onChange={(e) => handleUpdateYarnRun(selectedGroupIndex, m.id, run.id, 'efficiencyPct', e.target.value)}
+                                                                                className={`w-16 text-center rounded px-1 py-1 font-mono text-xs font-black outline-none border ${
+                                                                                    run.manualEfficiency
+                                                                                        ? 'bg-white dark:bg-zinc-800 border-amber-400 text-amber-800 dark:text-amber-300'
+                                                                                        : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-300'
+                                                                                }`}
+                                                                                title={run.manualEfficiency ? 'بازدهی دستی فعال است' : `محاسبه خودکار: ${healthyCount} سالم ÷ ${run.positionsCount || 0} کل`}
+                                                                            />
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => handleUpdateYarnRun(selectedGroupIndex, m.id, run.id, 'manualEfficiency', !run.manualEfficiency)}
+                                                                                className="p-1 rounded border border-slate-200 dark:border-zinc-700 text-slate-500 hover:text-indigo-600 cursor-pointer"
+                                                                                title={run.manualEfficiency ? 'بازگشت به محاسبه خودکار از پوزیشن معیوب' : 'باز کردن قفل برای تغییر دستی بازدهی'}
+                                                                            >
+                                                                                {run.manualEfficiency ? <Unlock size={12} /> : <Lock size={12} />}
+                                                                            </button>
+                                                                        </div>
+                                                                        <span className="text-[9px] text-slate-500 block mt-0.5">
+                                                                            {run.manualEfficiency ? 'دستی' : `خودکار (${healthyCount} سالم)`}
+                                                                        </span>
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700 bg-indigo-50/20 dark:bg-indigo-950/10">
+                                                                        <input
+                                                                            type="number"
+                                                                            step="10"
+                                                                            min="1"
+                                                                            value={run.speedMpm ?? ''}
+                                                                            onChange={(e) => handleUpdateYarnRun(selectedGroupIndex, m.id, run.id, 'speedMpm', parseFloat(e.target.value) || 0)}
+                                                                            className="w-full text-center bg-white dark:bg-zinc-800 border border-indigo-300 dark:border-indigo-700 rounded px-1.5 py-1 font-mono font-black text-xs text-indigo-950 dark:text-indigo-300 outline-none focus:ring-1 focus:ring-indigo-500"
+                                                                        />
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700">
+                                                                        <input
+                                                                            type="number"
+                                                                            min="1"
+                                                                            max="365"
+                                                                            value={run.daysCount ?? ''}
+                                                                            onChange={(e) => {
+                                                                                const raw = e.target.value.trim();
+                                                                                handleUpdateYarnRun(
+                                                                                    selectedGroupIndex,
+                                                                                    m.id,
+                                                                                    run.id,
+                                                                                    'daysCount',
+                                                                                    raw === '' ? undefined : Math.max(1, Math.min(365, parseInt(raw, 10) || 1))
+                                                                                );
+                                                                            }}
+                                                                            placeholder={`${machineEffDays}`}
+                                                                            title={`در صورت خالی بودن، از بازه دستگاه (${machineEffDays} روز) ارث‌بری می‌شود`}
+                                                                            className="w-full text-center bg-white dark:bg-zinc-800 border border-slate-300 dark:border-zinc-600 rounded px-1.5 py-1 font-mono font-bold text-xs text-slate-800 dark:text-slate-200 outline-none focus:ring-1 focus:ring-indigo-500"
+                                                                        />
+                                                                        <span className="text-[9px] text-slate-400 block mt-0.5">مبنا: {runEffDays} روز</span>
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700 font-mono font-black text-xs bg-emerald-50/40 dark:bg-emerald-950/20 text-emerald-800 dark:text-emerald-300">
+                                                                        {runDailyKg > 0 ? Math.round(runDailyKg).toLocaleString('fa-IR') : '۰'}
+                                                                    </td>
+
+                                                                    <td className="p-1.5 border-r border-slate-200 dark:border-zinc-700 font-mono font-black text-xs bg-emerald-100/40 dark:bg-emerald-950/40 text-emerald-950 dark:text-emerald-200">
+                                                                        {runPeriodKg > 0 ? Math.round(runPeriodKg).toLocaleString('fa-IR') : '۰'}
+                                                                        <span className="block text-[9px] font-normal text-slate-500">({runEffDays} روز)</span>
+                                                                    </td>
+
+                                                                    <td className="p-1.5">
+                                                                        <div className="flex items-center justify-center gap-1">
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => handleUpdateYarnRun(selectedGroupIndex, m.id, run.id, 'active', run.active === false)}
+                                                                                className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                                                                                    run.active !== false
+                                                                                        ? 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300 border border-emerald-300'
+                                                                                        : 'bg-slate-200 dark:bg-zinc-700 text-slate-600 dark:text-slate-400'
+                                                                                }`}
+                                                                            >
+                                                                                {run.active !== false ? 'فعال' : 'توقف'}
+                                                                            </button>
+                                                                            {runs.length > 1 && (
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={() => handleDeleteYarnRun(selectedGroupIndex, m.id, run.id)}
+                                                                                    className="text-rose-500 hover:text-rose-700 p-1 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded cursor-pointer"
+                                                                                    title="حذف این ردیف نخ"
+                                                                                >
+                                                                                    <Trash2 size={13} />
+                                                                                </button>
+                                                                            )}
+                                                                        </div>
+                                                                    </td>
+                                                                </tr>
+                                                            );
+                                                        })}
+                                                    </tbody>
+                                                </table>
+                                            </div>
+
+                                            {/* Machine Position Warning Banner if over-allocated */}
+                                            {isOverAllocated && (
+                                                <div className="bg-rose-50 dark:bg-rose-950/40 border-t border-rose-200 dark:border-rose-800 px-3 py-1.5 text-[11px] font-bold text-rose-800 dark:text-rose-300 flex items-center gap-1.5">
+                                                    <AlertTriangle size={14} className="shrink-0" />
+                                                    <span>
+                                                        توجه: مجموع پوزیشن‌های تخصیص‌یافته به نخ‌ها ({allocatedPos}) از ظرفیت کل فیزیکی این دستگاه ({totalPhysicalPos}) بیشتر است.
+                                                    </span>
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+
+                        {/* Current Line Total Bar */}
+                        <div className="bg-slate-100 dark:bg-zinc-800/90 border border-slate-300 dark:border-zinc-700 rounded-xl p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <div className="text-xs font-black text-slate-800 dark:text-slate-200 flex items-center gap-2">
+                                <Layers size={16} className="text-blue-600" />
+                                <span>جمع کل ظرفیت ایده‌آل خط {currentGroup.groupName}:</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-4 text-xs">
+                                <span>
+                                    روزانه:{' '}
+                                    <strong className="font-mono font-black text-emerald-700 dark:text-emerald-300 text-sm">
+                                        {Math.round(currentGroupStats?.dailyKg || 0).toLocaleString('fa-IR')} kg
+                                    </strong>
+                                </span>
+                                <span>
+                                    کل دوره ({currentGroupEffDays} روز):{' '}
+                                    <strong className="font-mono font-black text-indigo-700 dark:text-indigo-300 text-sm">
+                                        {Math.round(currentGroupStats?.periodKg || 0).toLocaleString('fa-IR')} kg
+                                    </strong>
+                                </span>
+                            </div>
+                        </div>
+                    </div>
+                )}
+            </div>
+
+            {/* Product Summary & Comprehensive PDF + Bot Delivery Panel */}
+            <div className="bg-white dark:bg-zinc-900 rounded-2xl border border-indigo-200 dark:border-indigo-900/60 p-4 shadow-sm space-y-4">
+                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                    <div className="space-y-1">
+                        <h4 className="text-sm font-black text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                            <PackageCheck size={18} className="text-indigo-600" />
+                            گزارش جامع PDF پلن و ارسال مستقیم به گروه آمار تولید (بات تلگرام و بله)
+                        </h4>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                            خروجی تک‌دستگاه، تک‌خط یا برنامه جامع کل کارخانه (همراه با تفکیک نخ‌ها، پوزیشن معیوب، بازدهی خودکار و بازه‌های تولید)
+                        </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center gap-1 bg-slate-100 dark:bg-zinc-800 p-1 rounded-xl border border-slate-200 dark:border-zinc-700">
+                            <button
+                                type="button"
+                                onClick={() => setReportScope('factory')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                                    reportScope === 'factory' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-700 dark:text-slate-300 hover:bg-white/60'
+                                }`}
+                            >
+                                کل کارخانه (همه خطوط)
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setReportScope('line')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                                    reportScope === 'line' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-700 dark:text-slate-300 hover:bg-white/60'
+                                }`}
+                            >
+                                خط جاری ({currentGroup?.groupName})
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setReportScope('machine')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                                    reportScope === 'machine' ? 'bg-indigo-600 text-white shadow-xs' : 'text-slate-700 dark:text-slate-300 hover:bg-white/60'
+                                }`}
+                            >
+                                تک‌به‌تک دستگاه
+                            </button>
+                        </div>
+
+                        {reportScope === 'machine' && (
+                            <select
+                                value={reportMachineKey}
+                                onChange={(e) => setReportMachineKey(e.target.value)}
+                                className="bg-slate-50 dark:bg-zinc-800 border border-slate-300 dark:border-zinc-600 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500"
+                            >
+                                {allMachinesIndex.map(item => (
+                                    <option key={item.key} value={item.key}>
+                                        {item.groupName} — {item.machine.code} ({item.machine.name})
+                                    </option>
+                                ))}
+                            </select>
+                        )}
+
+                        <button
+                            type="button"
+                            onClick={() => handleDownloadPlanPdf()}
+                            disabled={isExportingPdf}
+                            className="bg-slate-800 hover:bg-slate-900 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-white font-bold text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 shadow-sm transition-all cursor-pointer disabled:opacity-50"
+                        >
+                            <FileText size={15} />
+                            <span>{isExportingPdf ? 'در حال آماده‌سازی...' : 'دانلود / چاپ PDF'}</span>
+                        </button>
+
+                        <button
+                            type="button"
+                            onClick={() => handleSendPlanToBot()}
+                            disabled={isSendingBot}
+                            className="bg-gradient-to-r from-sky-600 to-blue-700 hover:from-sky-700 hover:to-blue-800 text-white font-extrabold text-xs px-4 py-2 rounded-xl flex items-center gap-1.5 shadow-md shadow-sky-600/20 transition-all cursor-pointer disabled:opacity-50"
+                        >
+                            <Send size={15} />
+                            <span>{isSendingBot ? 'در حال ارسال PDF...' : 'ارسال PDF به گروه آمار تولید'}</span>
+                        </button>
+                    </div>
+                </div>
+
+                {/* Live Rollup Preview by Product / Yarn */}
+                {overallPlanStats.productSummary.length > 0 && (
+                    <div className="border border-slate-200 dark:border-zinc-700 rounded-xl overflow-hidden">
+                        <div className="bg-slate-50 dark:bg-zinc-800/70 px-3 py-2 border-b border-slate-200 dark:border-zinc-700 flex items-center justify-between">
+                            <span className="text-xs font-black text-slate-700 dark:text-slate-200">
+                                خلاصه برنامه تولید کارخانه به تفکیک هر نخ / کالا ({overallPlanStats.productSummary.length} ردیف کالایی)
+                            </span>
+                            <span className="text-[11px] text-slate-500">مجموع بازه‌ها و خطوط</span>
+                        </div>
+                        <div className="overflow-x-auto max-h-60">
+                            <table className="w-full text-center text-xs border-collapse">
+                                <thead className="sticky top-0 bg-slate-100 dark:bg-zinc-800 text-slate-700 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-zinc-700">
+                                    <tr>
+                                        <th className="p-2 w-10">#</th>
+                                        <th className="p-2 text-right">نام نخ / کالا</th>
+                                        <th className="p-2">خطوط تولید</th>
+                                        <th className="p-2">پوزیشن کل</th>
+                                        <th className="p-2">معیوب</th>
+                                        <th className="p-2">سالم</th>
+                                        <th className="p-2">روزانه (kg)</th>
+                                        <th className="p-2">دوره (kg)</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-200 dark:divide-zinc-700">
+                                    {overallPlanStats.productSummary.map((prod, idx) => (
+                                        <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-zinc-800/40">
+                                            <td className="p-2 font-mono text-slate-500">{idx + 1}</td>
+                                            <td className="p-2 text-right font-bold text-slate-800 dark:text-slate-100">{prod.yarnName}</td>
+                                            <td className="p-2 text-[11px] text-slate-500">{Array.from(prod.lines).join('، ')}</td>
+                                            <td className="p-2 font-mono">{prod.positions.toLocaleString('fa-IR')}</td>
+                                            <td className={`p-2 font-mono ${prod.defective > 0 ? 'text-rose-600 font-bold' : 'text-slate-400'}`}>
+                                                {prod.defective.toLocaleString('fa-IR')}
+                                            </td>
+                                            <td className="p-2 font-mono text-emerald-700 dark:text-emerald-300 font-bold">
+                                                {Math.max(0, prod.positions - prod.defective).toLocaleString('fa-IR')}
+                                            </td>
+                                            <td className="p-2 font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                                                {Math.round(prod.dailyKg).toLocaleString('fa-IR')}
+                                            </td>
+                                            <td className="p-2 font-mono font-black text-indigo-700 dark:text-indigo-300">
+                                                {Math.round(prod.periodKg).toLocaleString('fa-IR')}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
                         </div>
                     </div>
                 )}
@@ -770,7 +1941,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                             <button
                                 type="button"
                                 onClick={() => setShowAddGroupModal(false)}
-                                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg"
+                                className="text-slate-400 hover:text-slate-600 p-1 rounded-lg cursor-pointer"
                             >
                                 <X size={16} />
                             </button>
@@ -796,7 +1967,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                                                 key={gIdx}
                                                 type="button"
                                                 onClick={() => setNewGroupNameInput(gName)}
-                                                className="text-[10px] font-bold bg-slate-100 dark:bg-zinc-800 hover:bg-blue-50 hover:text-blue-600 text-slate-700 dark:text-slate-300 px-2 py-0.5 rounded-lg border border-slate-200 dark:border-zinc-700 transition-colors"
+                                                className="text-[10px] font-bold bg-slate-100 dark:bg-zinc-800 hover:bg-blue-50 hover:text-blue-600 text-slate-700 dark:text-slate-300 px-2 py-0.5 rounded-lg border border-slate-200 dark:border-zinc-700 transition-colors cursor-pointer"
                                             >
                                                 {gName}
                                             </button>
@@ -810,14 +1981,14 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                             <button
                                 type="button"
                                 onClick={() => setShowAddGroupModal(false)}
-                                className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 dark:hover:bg-zinc-800"
+                                className="px-3 py-1.5 rounded-xl text-xs font-bold text-slate-600 hover:bg-slate-100 dark:hover:bg-zinc-800 cursor-pointer"
                             >
                                 انصراف
                             </button>
                             <button
                                 type="button"
                                 onClick={handleAddNewGroup}
-                                className="px-4 py-1.5 rounded-xl text-xs font-black bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-500/20"
+                                className="px-4 py-1.5 rounded-xl text-xs font-black bg-blue-600 hover:bg-blue-700 text-white shadow-md shadow-blue-500/20 cursor-pointer"
                             >
                                 ایجاد خط
                             </button>

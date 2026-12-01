@@ -72,7 +72,7 @@ import {
     Target,
     Cpu
 } from 'lucide-react';
-import ProductionPlanManager from './ProductionPlanManager';
+import ProductionPlanManager, { calculateMachineDailyCapacity } from './ProductionPlanManager';
 import { ProductionPlanConfig } from '../types';
 import * as jalaali from 'jalaali-js';
 import { 
@@ -4300,19 +4300,14 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             };
         }
 
-        // 1. Calculate Plan Ideal Capacity per day directly from active machines in activeProdPlan
+        // 1. Calculate Plan Ideal Capacity per day directly from active machines & multi-yarn runs in activeProdPlan
         const calculatePlanGroupDaily = (groupName: string): number => {
             if (!activeProdPlan || !Array.isArray(activeProdPlan.lineGroups)) return 0;
             const targetGrp = activeProdPlan.lineGroups.find(g => g.groupName === groupName);
             if (!targetGrp || !Array.isArray(targetGrp.machines)) return 0;
             return targetGrp.machines.reduce((sum, m) => {
                 if (m.active === false) return sum;
-                const yarn = Number(m.yarnCount) || 0;
-                const pos = Number(m.positionsCount) || 0;
-                const spd = Number(m.speedMpm) || 0;
-                const eff = Number(m.efficiencyPct ?? 100) / 100;
-                if (yarn <= 0 || pos <= 0 || spd <= 0) return sum;
-                return sum + (((yarn * 60 * 24 * pos * spd) / 9000000) * eff);
+                return sum + calculateMachineDailyCapacity(m);
             }, 0);
         };
 
@@ -10258,6 +10253,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                         dateTo={dateTo}
                                         currentPlan={activeProdPlan}
                                         availableGroups={prodLiveGroups && prodLiveGroups.length > 0 ? prodLiveGroups.map((g: any) => g.name || g.groupName || g) : ['dty یا پلی استر', 'POY', 'کش', 'اسپاندکس (کاور)', 'پلی استر شوایتر', 'نایلون', 'FDY', 'الیاف']}
+                                        availableItems={prodLiveItems && prodLiveItems.length > 0 ? Array.from(new Set(prodLiveItems.map((it: any) => String(it.name || it.itemName || '').trim()).filter(Boolean))) : []}
                                         onPlanUpdated={(updatedPlan, newIdealTargets) => {
                                             setActiveProdPlan(updatedPlan);
                                             if (newIdealTargets) {

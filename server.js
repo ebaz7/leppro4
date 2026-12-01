@@ -5371,11 +5371,41 @@ app.get('/api/sayan/production-plan', (req, res) => {
     }
 });
 
+function computeYarnRunEfficiencyPct(run) {
+    const pos = Math.max(0, Number(run?.positionsCount) || 0);
+    const def = Math.min(pos, Math.max(0, Number(run?.defectivePositions) || 0));
+    const healthy = Math.max(0, pos - def);
+    const autoEff = pos > 0 ? Number(((healthy / pos) * 100).toFixed(2)) : 0;
+    if (run?.manualEfficiency === true && run?.efficiencyPct !== undefined && run?.efficiencyPct !== null) {
+        return Math.min(100, Math.max(0, Number(run.efficiencyPct) || 0));
+    }
+    return autoEff;
+}
+
+function computeYarnRunDailyKg(run) {
+    if (!run || run.active === false) return 0;
+    const yarn = Number(run.yarnCount) || 0;
+    const pos = Math.max(0, Number(run.positionsCount) || 0);
+    const spd = Number(run.speedMpm) || 0;
+    const eff = computeYarnRunEfficiencyPct(run) / 100;
+    if (yarn <= 0 || pos <= 0 || spd <= 0 || eff <= 0) return 0;
+    return ((yarn * 60 * 24 * pos * spd) / 9000000) * eff;
+}
+
+function resolveProductionPlanDays(runDays, machineDays, lineDays, planDays) {
+    const candidates = [runDays, machineDays, lineDays, planDays];
+    for (const c of candidates) {
+        const n = Number(c);
+        if (Number.isFinite(n) && n >= 1) return Math.round(n);
+    }
+    return 1;
+}
+
 app.post('/api/sayan/production-plan/save', (req, res) => {
     try {
         const db = getDb();
-        const { plan, dateFrom, dateTo, isDefault, applyToIdealTargets } = req.body;
-        if (!plan || !plan.lineGroups) {
+        const { plan, dateFrom, dateTo, isDefault, applyToIdealTargets } = req.body || {};
+        if (!plan || !Array.isArray(plan.lineGroups)) {
             return res.status(400).json({ error: 'اطلاعات پلن و دستگاه‌های تولید الزامی است' });
         }
 
@@ -5385,6 +5415,7 @@ app.post('/api/sayan/production-plan/save', (req, res) => {
         const now = new Date().toISOString();
         const planToSave = {
             ...plan,
+            daysCount: Math.max(1, Number(plan.daysCount) || 1),
             updatedAt: now
         };
 
@@ -5402,29 +5433,51 @@ app.post('/api/sayan/production-plan/save', (req, res) => {
             };
         }
 
-        // If applyToIdealTargets is requested, calculate ideal capacity per group and sync into productionIdealTargets
+        // If applyToIdealTargets is requested, calculate ideal capacity per group and per yarn/item
         if (applyToIdealTargets) {
             db.productionIdealTargets = db.productionIdealTargets || { byItem: {}, byGroup: {} };
             db.productionIdealTargets.byGroup = db.productionIdealTargets.byGroup || {};
+            db.productionIdealTargets.byItem = db.productionIdealTargets.byItem || {};
 
-            const days = Math.max(1, Number(plan.daysCount) || 1);
+            const globalDays = Math.max(1, Number(planToSave.daysCount) || 1);
+            const itemPeriodAccumulator = {};
 
-            plan.lineGroups.forEach(grp => {
-                let groupDailyTotal = 0;
+            planToSave.lineGroups.forEach(grp => {
+                if (!grp || !grp.groupName) return;
+                const lineDays = grp.daysCount;
+                let groupPeriodTotal = 0;
+
                 (grp.machines || []).forEach(m => {
-                    if (m.active !== false) {
-                        const yarn = Number(m.yarnCount) || 0;
-                        const pos = Number(m.positionsCount) || 0;
-                        const spd = Number(m.speedMpm) || 0;
-                        const eff = Number(m.efficiencyPct || 100) / 100;
-                        // Daily formula: (yarn * 60 * 24 * pos * spd) / 9,000,000
-                        const dailyIdeal = ((yarn * 60 * 24 * pos * spd) / 9000000) * eff;
-                        groupDailyTotal += dailyIdeal;
+                    if (!m || m.active === false) return;
+                    const machineDays = m.daysCount;
+
+                    if (Array.isArray(m.yarnRuns) && m.yarnRuns.length > 0) {
+                        m.yarnRuns.forEach(run => {
+                            if (!run || run.active === false) return;
+                            const dailyKg = computeYarnRunDailyKg(run);
+                            const effDays = resolveProductionPlanDays(run.daysCount, machineDays, lineDays, globalDays);
+                            const runPeriodKg = dailyKg * effDays;
+                            groupPeriodTotal += runPeriodKg;
+
+                            const itemName = String(run.yarnName || '').trim();
+                            if (itemName) {
+                                itemPeriodAccumulator[itemName] = (itemPeriodAccumulator[itemName] || 0) + runPeriodKg;
+                            }
+                        });
+                    } else {
+                        const legacyDaily = computeYarnRunDailyKg(m);
+                        const effDays = resolveProductionPlanDays(undefined, machineDays, lineDays, globalDays);
+                        groupPeriodTotal += legacyDaily * effDays;
                     }
                 });
-                const groupPeriodTotal = Math.round(groupDailyTotal * days);
-                db.productionIdealTargets.byGroup[grp.groupName] = groupPeriodTotal;
-                db.productionIdealTargets[`group_${grp.groupName}`] = groupPeriodTotal;
+
+                const roundedGroupTotal = Math.round(groupPeriodTotal);
+                db.productionIdealTargets.byGroup[grp.groupName] = roundedGroupTotal;
+                db.productionIdealTargets[`group_${grp.groupName}`] = roundedGroupTotal;
+            });
+
+            Object.entries(itemPeriodAccumulator).forEach(([itemName, totalKg]) => {
+                db.productionIdealTargets.byItem[itemName] = Math.round(totalKg);
             });
         }
 
@@ -5437,6 +5490,101 @@ app.post('/api/sayan/production-plan/save', (req, res) => {
         });
     } catch (e) {
         console.error("Save production plan error:", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.post('/api/sayan/production-plan/send-bot', async (req, res) => {
+    try {
+        const db = getDb();
+        const {
+            scope,
+            title,
+            caption,
+            filename,
+            pdfBase64,
+            selectedPlatforms,
+            customTargets
+        } = req.body || {};
+
+        if (!pdfBase64 || typeof pdfBase64 !== 'string') {
+            return res.status(400).json({ error: 'فایل PDF گزارش تولید ارسال نشده است.' });
+        }
+
+        const cleanedBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
+        if (!cleanedBase64 || cleanedBase64.length > 35 * 1024 * 1024) {
+            return res.status(400).json({ error: 'حجم یا فرمت فایل PDF نامعتبر است.' });
+        }
+
+        const pdfBuffer = Buffer.from(cleanedBase64, 'base64');
+        if (!pdfBuffer || pdfBuffer.length < 100) {
+            return res.status(400).json({ error: 'محتوای PDF نامعتبر است.' });
+        }
+
+        const allowedPlatforms = Array.isArray(selectedPlatforms) && selectedPlatforms.length > 0
+            ? selectedPlatforms.filter(p => ['telegram', 'bale', 'whatsapp'].includes(String(p)))
+            : ['telegram', 'bale', 'whatsapp'];
+
+        const uniqueTargets = collectBotTargets(db, {
+            category: 'production',
+            platforms: allowedPlatforms,
+            customTargets: customTargets || null
+        });
+
+        if (uniqueTargets.length === 0) {
+            return res.status(400).json({
+                error: 'هیچ شناسه گروه آمار تولید (تلگرام، بله یا واتساپ) در تنظیمات سیستم یافت نشد. لطفاً در «تنظیمات سیستم -> اطلاع‌رسانی ربات» شناسه گروه آمار تولید را وارد نمایید.'
+            });
+        }
+
+        const rawName = String(filename || `Production_Plan_${Date.now()}.pdf`)
+            .replace(/[\\/:"*?<>|]+/g, '_')
+            .trim();
+        const safeFilename = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
+        const safeCaption = String(caption || title || 'گزارش جامع پلن و ظرفیت تولید').slice(0, 3500);
+
+        let sentCount = 0;
+        let lastError = null;
+        for (const target of uniqueTargets) {
+            try {
+                if (target.platform === 'telegram') {
+                    await telegram.sendBotDocument(target.id, pdfBuffer, safeFilename, safeCaption);
+                    sentCount++;
+                } else if (target.platform === 'bale') {
+                    await bale.sendBotDocument(target.id, pdfBuffer, safeFilename, safeCaption);
+                    sentCount++;
+                } else if (target.platform === 'whatsapp') {
+                    const wa = await safeImport('./backend/whatsapp.js');
+                    if (wa && wa.sendMessage) {
+                        const waRes = await wa.sendMessage(target.id, safeCaption, {
+                            data: pdfBuffer.toString('base64'),
+                            mimeType: 'application/pdf',
+                            filename: safeFilename
+                        });
+                        if (waRes && waRes.success === false) {
+                            throw new Error(waRes.error || 'خطا در ارسال واتساپ');
+                        }
+                        sentCount++;
+                    }
+                }
+            } catch (err) {
+                lastError = err.message;
+                console.error(`[Send Production Plan] Failed for ${target.platform}:${target.id} (scope=${scope || 'all'}):`, err.message);
+            }
+        }
+
+        if (sentCount === 0) {
+            return res.status(400).json({ error: `ارسال فایل پلن به گروه آمار تولید ناموفق بود: ${lastError || 'خطای اتصال به ربات'}` });
+        }
+
+        res.json({
+            success: true,
+            sentCount,
+            totalTargets: uniqueTargets.length,
+            message: `گزارش PDF پلن تولید با موفقیت به ${sentCount} گروه آمار تولید در بات‌ها ارسال شد.`
+        });
+    } catch (e) {
+        console.error('Send Production Plan Bot Error:', e);
         res.status(500).json({ error: e.message });
     }
 });

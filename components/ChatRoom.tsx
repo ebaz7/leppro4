@@ -511,26 +511,45 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         }
     }, []);
 
-    // Handle directChatTarget updates dynamically (including notification taps)
-    useEffect(() => {
-        if (!directChatTarget) return;
-        const targetId = directChatTarget.id || '';
-        const hasTask = Boolean(directChatTarget.taskId);
+    const pendingDirectTargetRef = useRef<{ type: 'public' | 'private' | 'group' | 'task_group' | 'system', id: string, taskId?: string } | null>(null);
 
-        if (targetId || directChatTarget.type === 'public') {
-            let resolvedType: 'public' | 'private' | 'group' | 'task_group' | 'system' = directChatTarget.type;
+    const applyDirectChatTarget = (target: { type: 'public' | 'private' | 'group' | 'task_group' | 'system', id: string, taskId?: string }) => {
+        const targetId = (target.id || '').trim();
+        const hasTask = Boolean(target.taskId);
+        let fullyResolved = true;
+
+        if (targetId || target.type === 'public') {
+            let resolvedType: 'public' | 'private' | 'group' | 'task_group' | 'system' = target.type;
             let resolvedId = targetId || 'public';
 
-            if (resolvedType === 'group' && (hasTask || taskGroups.some(tg => tg.id === resolvedId))) {
-                resolvedType = 'task_group';
-            } else if (resolvedType === 'private' && users.length > 0) {
-                const lowerTarget = resolvedId.trim().toLowerCase();
-                const matchedUser =
-                    users.find(u => u.username?.trim().toLowerCase() === lowerTarget) ||
-                    users.find(u => u.fullName?.trim().toLowerCase() === lowerTarget) ||
-                    users.find(u => u.fullName?.trim().toLowerCase().includes(lowerTarget));
-                if (matchedUser?.username) {
-                    resolvedId = matchedUser.username;
+            if (resolvedType === 'group') {
+                if (hasTask || taskGroups.some(tg => tg.id === resolvedId)) {
+                    resolvedType = 'task_group';
+                } else {
+                    const lowerG = resolvedId.toLowerCase();
+                    const matchedGrp = groups.find(g => g.id === resolvedId || g.name?.trim().toLowerCase() === lowerG);
+                    const matchedTg = taskGroups.find(tg => tg.id === resolvedId || tg.name?.trim().toLowerCase() === lowerG);
+                    if (matchedTg) {
+                        resolvedType = 'task_group';
+                        resolvedId = matchedTg.id;
+                    } else if (matchedGrp) {
+                        resolvedId = matchedGrp.id;
+                    } else if (groups.length === 0 && taskGroups.length === 0) {
+                        fullyResolved = false;
+                    }
+                }
+            } else if (resolvedType === 'private') {
+                if (users.length > 0) {
+                    const lowerTarget = resolvedId.toLowerCase();
+                    const matchedUser =
+                        users.find(u => u.username?.trim().toLowerCase() === lowerTarget) ||
+                        users.find(u => u.fullName?.trim().toLowerCase() === lowerTarget) ||
+                        users.find(u => u.fullName?.trim().toLowerCase().includes(lowerTarget));
+                    if (matchedUser?.username) {
+                        resolvedId = matchedUser.username;
+                    }
+                } else {
+                    fullyResolved = false;
                 }
             }
 
@@ -548,14 +567,17 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             if (typeof document === 'undefined' || document.visibilityState === 'visible') {
                 setTimeout(() => {
                     markAsRead(resolvedId, resolvedType);
-                    scrollToBottom();
-                }, 120);
+                    scrollToBottom('auto');
+                }, 100);
+                setTimeout(() => {
+                    scrollToBottom('auto');
+                }, 360);
             }
         }
 
-        if (directChatTarget.taskId) {
-            pendingTaskIdRef.current = directChatTarget.taskId;
-            const foundTask = tasks.find(t => t.id === directChatTarget.taskId);
+        if (target.taskId) {
+            pendingTaskIdRef.current = target.taskId;
+            const foundTask = tasks.find(t => t.id === target.taskId);
             if (foundTask) {
                 if (foundTask.groupId) {
                     setActiveTab('TASKS');
@@ -567,10 +589,36 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             }
         }
 
+        pendingDirectTargetRef.current = fullyResolved ? null : target;
+    };
+
+    // Handle directChatTarget updates dynamically (including notification taps)
+    useEffect(() => {
+        if (!directChatTarget) return;
+        applyDirectChatTarget(directChatTarget);
         if (onClearDirectChatTarget) {
             onClearDirectChatTarget();
         }
-    }, [directChatTarget, onClearDirectChatTarget, tasks, taskGroups, users]);
+    }, [directChatTarget]);
+
+    // Also listen for imperative deep-link events so rapid taps always navigate even if ChatRoom just mounted/updated
+    useEffect(() => {
+        const onDirectChatEvent = (e: Event) => {
+            const detail = (e as CustomEvent).detail;
+            if (detail && (detail.id || detail.type === 'public' || detail.taskId)) {
+                applyDirectChatTarget(detail);
+            }
+        };
+        window.addEventListener('DLKAM_OPEN_DIRECT_CHAT', onDirectChatEvent);
+        return () => window.removeEventListener('DLKAM_OPEN_DIRECT_CHAT', onDirectChatEvent);
+    }, [users, groups, taskGroups, tasks]);
+
+    // Re-resolve pending direct target once users / groups / taskGroups finish loading on cold start
+    useEffect(() => {
+        if (pendingDirectTargetRef.current && (users.length > 0 || groups.length > 0 || taskGroups.length > 0)) {
+            applyDirectChatTarget(pendingDirectTargetRef.current);
+        }
+    }, [users, groups, taskGroups]);
 
     // Auto-upgrade group -> task_group if taskGroups load slightly after direct navigation
     useEffect(() => {
@@ -1290,52 +1338,21 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         };
     }, [activeChannel, isActiveTab]);
 
-    // Handle Mobile Back Button Logic (Browser History)
+    // Handle Android/Mobile Back Button Logic safely via REGISTER_BACK_ACTION without mutating #chat URL or resetting activeChannel via spurious popstate events
     useEffect(() => {
-        if (activeChannel) {
-            // Push a state so "Back" button closes chat instead of exiting app
-            try {
-                const state = { chatOpen: true };
-                window.history.pushState(state, '', window.location.pathname + (window.location.hash.includes('#chat') ? '' : '#chat'));
-                
-                const handlePopState = (event: PopStateEvent) => {
-                    if (!event.state?.chatOpen) {
-                        setActiveChannel(null);
-                    }
-                };
-    
-                window.addEventListener('popstate', handlePopState);
-                return () => {
-                    window.removeEventListener('popstate', handlePopState);
-                };
-            } catch (e) {
-                console.warn("History push failed", e);
-            }
-        }
-    }, [activeChannel]);
-
-    useEffect(() => {
-        const isChatRouteActive = typeof window !== 'undefined' && (
-            window.location.hash.toLowerCase().includes('chat') ||
-            window.location.pathname.toLowerCase().includes('chat')
-        );
-        if (!isChatRouteActive) {
-            return;
-        }
+        if (!isActiveTab) return;
         if (activeChannel) {
             const handleBack = () => {
-                 setActiveChannel(null);
+                setActiveChannel(null);
             };
             window.dispatchEvent(new CustomEvent('REGISTER_BACK_ACTION', { detail: handleBack }));
+            return () => {
+                window.dispatchEvent(new CustomEvent('UNREGISTER_BACK_ACTION'));
+            };
         } else {
             window.dispatchEvent(new CustomEvent('UNREGISTER_BACK_ACTION'));
         }
-        return () => {
-            if (isChatRouteActive) {
-                window.dispatchEvent(new CustomEvent('UNREGISTER_BACK_ACTION'));
-            }
-        };
-    }, [activeChannel]);
+    }, [isActiveTab, activeChannel]);
 
     // Handle Document Visibility for Notifications
     useEffect(() => {

@@ -195,7 +195,9 @@ function App() {
   const customBackRef = useRef<(() => void) | null>(null);
   const lastBackTimestampRef = useRef<number>(0);
   const currentUserRef = useRef<User | null>(currentUser);
+  const appGroupsRef = useRef<ChatGroup[]>([]);
   const appTaskGroupsRef = useRef<TaskGroup[]>([]);
+  const appUsersRef = useRef<User[]>([]);
   const activeChatChannelRef = useRef<{ type: 'public' | 'private' | 'group' | 'task_group' | 'system', id: string | null } | null>(null);
   const pendingNotificationUrlRef = useRef<string | null>(null);
   const pendingNotificationPayloadRef = useRef<{ url?: string; title?: string; body?: string; extra?: any } | null>(null);
@@ -273,6 +275,35 @@ function App() {
       }, 950);
   };
 
+  const readNativePendingNotificationPayload = (): { url: string; title?: string; body?: string } | null => {
+      try {
+          const dlkamBridge = (window as any).DlkamAndroid;
+          if (!dlkamBridge) return null;
+          if (typeof dlkamBridge.consumePendingNotificationPayload === 'function') {
+              const rawJson = dlkamBridge.consumePendingNotificationPayload();
+              if (rawJson && typeof rawJson === 'string') {
+                  try {
+                      const parsedPayload = JSON.parse(rawJson);
+                      if (parsedPayload && (parsedPayload.url || parsedPayload.title || parsedPayload.body)) {
+                          return {
+                              url: parsedPayload.url || '',
+                              title: parsedPayload.title || undefined,
+                              body: parsedPayload.body || undefined
+                          };
+                      }
+                  } catch {
+                      return { url: rawJson };
+                  }
+              }
+          }
+          if (typeof dlkamBridge.consumePendingNotificationUrl === 'function') {
+              const rawUrl = dlkamBridge.consumePendingNotificationUrl();
+              if (rawUrl) return { url: rawUrl };
+          }
+      } catch (_) {}
+      return null;
+  };
+
   const navigateFromNotificationUrl = (
       rawUrl: string | undefined,
       notifTitle?: string,
@@ -283,9 +314,12 @@ function App() {
       const hasContext = Boolean(cleanRawUrl || notifTitle || notifBody || (extraData && Object.keys(extraData).length > 0));
       if (!hasContext) return;
 
-      const dedupeKey = `${cleanRawUrl}|${notifTitle || ''}|${notifBody || ''}|${extraData?.id || ''}`;
+      const stripMetaParams = (u: string) =>
+          u.replace(/([?&])_(nt|nb)=[^&]*/g, '').replace(/[?&]$/, '');
+      const baseDedupeUrl = stripMetaParams(cleanRawUrl);
+      const dedupeKey = `${baseDedupeUrl}|${extraData?.id || ''}`;
       const now = Date.now();
-      if (lastHandledTapRef.current.key === dedupeKey && now - lastHandledTapRef.current.at < 500) {
+      if (baseDedupeUrl && lastHandledTapRef.current.key === dedupeKey && now - lastHandledTapRef.current.at < 700) {
           return;
       }
       lastHandledTapRef.current = { key: dedupeKey, at: now };
@@ -305,24 +339,53 @@ function App() {
 
       // Ensure mobile split view switches to primary pane where notification targets open
       setMobileActiveSplitPane('primary');
+      if (floatingTab) {
+          setFloatingTab(null);
+      }
 
       if (parsed.pv) {
-          setDirectChatTarget({ type: 'private', id: parsed.pv });
+          const pvLower = parsed.pv.trim().toLowerCase();
+          const matchedUser =
+              appUsersRef.current.find(u => u.username?.trim().toLowerCase() === pvLower) ||
+              appUsersRef.current.find(u => u.fullName?.trim().toLowerCase() === pvLower) ||
+              appUsersRef.current.find(u => u.fullName?.trim().toLowerCase().includes(pvLower));
+          const resolvedPv = matchedUser?.username || parsed.pv.trim();
+          const chatTarget = { type: 'private' as const, id: resolvedPv };
+          setDirectChatTarget(chatTarget);
           setActiveTab('chat');
+          try { window.dispatchEvent(new CustomEvent('DLKAM_OPEN_DIRECT_CHAT', { detail: chatTarget })); } catch (_) {}
       } else if (parsed.group) {
           const isTaskGrp = Boolean(parsed.task) || appTaskGroupsRef.current.some(g => g.id === parsed.group);
-          setDirectChatTarget({
-              type: isTaskGrp ? 'task_group' : 'group',
+          const chatTarget = {
+              type: (isTaskGrp ? 'task_group' : 'group') as 'task_group' | 'group',
               id: parsed.group,
               taskId: parsed.task || undefined
-          });
+          };
+          setDirectChatTarget(chatTarget);
           setActiveTab('chat');
+          try { window.dispatchEvent(new CustomEvent('DLKAM_OPEN_DIRECT_CHAT', { detail: chatTarget })); } catch (_) {}
+      } else if (parsed.groupNameHint) {
+          const hintLower = parsed.groupNameHint.trim().toLowerCase();
+          const matchedGrp = appGroupsRef.current.find(g => g.name?.trim().toLowerCase() === hintLower);
+          const matchedTaskGrp = appTaskGroupsRef.current.find(g => g.name?.trim().toLowerCase() === hintLower);
+          const chatTarget = matchedTaskGrp
+              ? { type: 'task_group' as const, id: matchedTaskGrp.id }
+              : matchedGrp
+                  ? { type: 'group' as const, id: matchedGrp.id }
+                  : { type: 'group' as const, id: parsed.groupNameHint.trim() };
+          setDirectChatTarget(chatTarget);
+          setActiveTab('chat');
+          try { window.dispatchEvent(new CustomEvent('DLKAM_OPEN_DIRECT_CHAT', { detail: chatTarget })); } catch (_) {}
       } else if (parsed.task) {
-          setDirectChatTarget({ type: 'task_group', id: '', taskId: parsed.task });
+          const chatTarget = { type: 'task_group' as const, id: '', taskId: parsed.task };
+          setDirectChatTarget(chatTarget);
           setActiveTab('chat');
+          try { window.dispatchEvent(new CustomEvent('DLKAM_OPEN_DIRECT_CHAT', { detail: chatTarget })); } catch (_) {}
       } else if (parsed.tab === 'chat') {
-          setDirectChatTarget({ type: 'public', id: 'public' });
+          const chatTarget = { type: 'public' as const, id: 'public' };
+          setDirectChatTarget(chatTarget);
           setActiveTab('chat');
+          try { window.dispatchEvent(new CustomEvent('DLKAM_OPEN_DIRECT_CHAT', { detail: chatTarget })); } catch (_) {}
       } else if (parsed.tab) {
           setActiveTab(parsed.tab);
           if (parsed.tab !== 'warehouse') setWarehouseInitialTab('dashboard');
@@ -438,20 +501,23 @@ function App() {
       if (currentUser) {
           // Consume any cold-start native Android notification intent URL once session is ready
           try {
-              const dlkamBridge = (window as any).DlkamAndroid;
-              const nativeUrl = dlkamBridge && typeof dlkamBridge.consumePendingNotificationUrl === 'function'
-                  ? dlkamBridge.consumePendingNotificationUrl()
-                  : '';
+              const nativePayload = readNativePendingNotificationPayload();
               const queuedPayload = pendingNotificationPayloadRef.current;
-              const queuedUrl = (queuedPayload?.url) || (pendingNotificationUrlRef.current !== 'pending' ? pendingNotificationUrlRef.current : '') || nativeUrl;
-              if (queuedUrl || queuedPayload) {
+              const queuedUrl =
+                  (queuedPayload?.url) ||
+                  (pendingNotificationUrlRef.current && pendingNotificationUrlRef.current !== 'pending' ? pendingNotificationUrlRef.current : '') ||
+                  nativePayload?.url ||
+                  '';
+              const queuedTitle = queuedPayload?.title || nativePayload?.title;
+              const queuedBody = queuedPayload?.body || nativePayload?.body;
+              if (queuedUrl || queuedPayload || nativePayload) {
                   pendingNotificationUrlRef.current = null;
                   pendingNotificationPayloadRef.current = null;
                   setTimeout(() => {
                       navigateFromNotificationUrl(
                           queuedUrl,
-                          queuedPayload?.title,
-                          queuedPayload?.body,
+                          queuedTitle,
+                          queuedBody,
                           queuedPayload?.extra
                       );
                   }, 60);
@@ -832,8 +898,14 @@ function App() {
   });
   const locallyReadMessageIdsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
+      appGroupsRef.current = appGroups;
+  }, [appGroups]);
+  useEffect(() => {
       appTaskGroupsRef.current = appTaskGroups;
   }, [appTaskGroups]);
+  useEffect(() => {
+      appUsersRef.current = appUsers;
+  }, [appUsers]);
   const [loading, setLoading] = useState(false);
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
   const notificationsRef = useRef<AppNotification[]>([]);
@@ -863,14 +935,11 @@ function App() {
     // Listen for direct notification taps across ALL platforms (Android MainActivity, Capacitor Push/Local, Web Notification onclick)
     const handleGlobalNotificationTap = (e: any) => {
         try {
-            const dlkamBridge = (window as any).DlkamAndroid;
-            const bridgeUrl = isNative && dlkamBridge && typeof dlkamBridge.consumePendingNotificationUrl === 'function'
-                ? dlkamBridge.consumePendingNotificationUrl()
-                : '';
+            const bridgePayload = isNative ? readNativePendingNotificationPayload() : null;
             const detail = e?.detail || {};
-            const targetUrl = detail.url || detail.targetUrl || detail.link || detail.tab || bridgeUrl || '';
-            const title = detail.title || '';
-            const body = detail.body || '';
+            const targetUrl = detail.url || detail.targetUrl || detail.link || detail.tab || bridgePayload?.url || '';
+            const title = detail.title || bridgePayload?.title || '';
+            const body = detail.body || bridgePayload?.body || '';
             if (targetUrl || title || body) {
                 navigateFromNotificationUrl(targetUrl, title, body, e?.detail || null);
             }
@@ -1943,12 +2012,9 @@ function App() {
       const handleAppStateChange = async (state: any) => {
           if (state.isActive) {
               try {
-                  const dlkamBridge = (window as any).DlkamAndroid;
-                  const nativeUrl = dlkamBridge && typeof dlkamBridge.consumePendingNotificationUrl === 'function'
-                      ? dlkamBridge.consumePendingNotificationUrl()
-                      : '';
-                  if (nativeUrl) {
-                      navigateFromNotificationUrl(nativeUrl);
+                  const nativePayload = readNativePendingNotificationPayload();
+                  if (nativePayload && (nativePayload.url || nativePayload.title || nativePayload.body)) {
+                      navigateFromNotificationUrl(nativePayload.url, nativePayload.title, nativePayload.body);
                   }
               } catch (_) {}
               triggerReload();

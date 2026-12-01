@@ -231,11 +231,12 @@ public class SyncWorker extends Worker {
                     for (int i = queueItems.length() - 1; i >= 0; i--) {
                         JSONObject item = queueItems.optJSONObject(i);
                         if (item == null) continue;
-                        String id = item.optString("id", "");
-                        String title = item.optString("title", "اعلان جدید");
-                        String body = item.optString("body", "");
-                        String targetUrl = item.optString("url", "");
-                        String type = item.optString("type", "");
+                        String id = optCleanString(item, "id");
+                        String title = optCleanString(item, "title");
+                        if (title.isEmpty()) title = "اعلان جدید";
+                        String body = optCleanString(item, "body");
+                        String targetUrl = optCleanString(item, "url");
+                        String type = optCleanString(item, "type");
                         if (id.isEmpty()) continue;
 
                         if (!isAlreadyShownLocally(prefs, id)) {
@@ -263,10 +264,11 @@ public class SyncWorker extends Worker {
                 for (int i = notifications.length() - 1; i >= 0; i--) {
                     JSONObject notif = notifications.optJSONObject(i);
                     if (notif == null) continue;
-                    String id = notif.optString("id", "");
-                    String title = notif.optString("title", "اعلان جدید");
-                    String body = notif.optString("body", "");
-                    String targetUrl = notif.optString("url", "");
+                    String id = optCleanString(notif, "id");
+                    String title = optCleanString(notif, "title");
+                    if (title.isEmpty()) title = "اعلان جدید";
+                    String body = optCleanString(notif, "body");
+                    String targetUrl = optCleanString(notif, "url");
                     if (id.isEmpty()) continue;
 
                     boolean isRead = notif.optBoolean("read", false);
@@ -284,7 +286,7 @@ public class SyncWorker extends Worker {
                     if (!isAlreadyShownLocally(prefs, id)) {
                         markShownLocally(prefs, id);
                         if (totalDisplayed < 5) {
-                            String channel = targetUrl.contains("chat") ? "chat_pv_channel" : "fcm_default_channel";
+                            String channel = (targetUrl.contains("chat") || title.startsWith("پیام از") || title.startsWith("پیام جدید از")) ? "chat_pv_channel" : "fcm_default_channel";
                             MainActivity.dispatchDlkamNotification(context, id, title, body, channel, targetUrl);
                             totalDisplayed++;
                         }
@@ -297,6 +299,15 @@ public class SyncWorker extends Worker {
             Log.e(TAG, "Error performing background synchronization", e);
             return false;
         }
+    }
+
+    private static String optCleanString(JSONObject obj, String key) {
+        if (obj == null || key == null || obj.isNull(key)) return "";
+        String val = obj.optString(key, "");
+        if (val == null) return "";
+        val = val.trim();
+        if ("null".equalsIgnoreCase(val) || "undefined".equalsIgnoreCase(val)) return "";
+        return val;
     }
 
     private static boolean isAlreadyShownLocally(SharedPreferences prefs, String id) {

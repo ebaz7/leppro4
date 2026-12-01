@@ -2442,20 +2442,41 @@ export interface BioLinkConfig {
     updatedAt?: number;
 }
 
+export interface ProductionYarnRun {
+    id: string;
+    yarnName: string; // نام نخ / کالا
+    itemCode?: string; // کد کالا (اختیاری)
+    yarnCount: number; // نمره نخ (دنییر) e.g. 150, 75, 300
+    positionsCount: number; // تعداد پوزیشن تخصیصی به این نخ
+    defectivePositions?: number; // تعداد پوزیشن معیوب
+    speedMpm: number; // سرعت دستگاه (متر بر دقیقه)
+    efficiencyPct?: number; // درصد بازدهی (محاسبه‌شده خودکار یا دستی)
+    manualEfficiency?: boolean; // اگر true باشد کاربر دستی بازدهی را ثبت کرده است
+    daysCount?: number; // بازه تولید اختصاصی برای این کالا/نخ (روز)
+    active?: boolean;
+    notes?: string;
+}
+
 export interface ProductionMachine {
     id: string;
     code: string; // e.g. "M-01" or "دستگاه ۱"
     name: string; // Machine name/description e.g. "DTY بارمگ ۱"
-    yarnCount: number; // نمره نخ (دنییر) e.g. 150, 75, 300
-    positionsCount: number; // تعداد پوزیشن e.g. 216, 240, 288
+    yarnCount: number; // نمره نخ (دنییر) - خلاصه یا مقدار پیش‌فرض تک‌ردیفه
+    positionsCount: number; // تعداد کل پوزیشن دستگاه e.g. 216, 240, 288
+    defectivePositions?: number; // تعداد کل پوزیشن معیوب دستگاه
     speedMpm: number; // سرعت دستگاه (متر بر دقیقه) e.g. 700, 800, 900
     efficiencyPct?: number; // ضریب بازدهی (اختیاری، پیش‌فرض ۱۰۰٪)
+    daysCount?: number; // بازه تولید اختصاصی دستگاه (روز)
+    yarnRuns?: ProductionYarnRun[]; // لیست چندگانه نخ‌ها/کالاهای در حال تولید همزمان روی این دستگاه
     active?: boolean; // دستگاه فعال در خط تولید
     notes?: string;
 }
 
 export interface ProductionLineGroup {
     groupName: string; // e.g. "dty یا پلی استر", "POY", "کش", "اسپاندکس (کاور)", etc.
+    daysCount?: number; // بازه تولید اختصاصی این خط (روز)
+    dateFrom?: string;
+    dateTo?: string;
     machines: ProductionMachine[];
 }
 

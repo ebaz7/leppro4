@@ -26,6 +26,7 @@ export interface ParsedNotificationDeepLink {
   ticketId?: string;
   pv?: string;
   group?: string;
+  groupNameHint?: string;
   task?: string;
   subTab?: string;
   filterStatus?: string;
@@ -182,7 +183,15 @@ export function mapNotificationUrlToTab(rawUrl?: string | null, fallbackText?: s
   if (text.includes('تیکت') || text.includes('پشتیبانی')) {
     return 'tickets';
   }
-  if (text.includes('تسک') || text.includes('پیام از') || text.includes('پیام جدید از') || text.includes('منشن جدید')) {
+  if (
+    text.includes('تسک') ||
+    text.includes('پیام از') ||
+    text.includes('پیام جدید از') ||
+    text.includes('منشن جدید') ||
+    text.includes('کانال عمومی') ||
+    text.includes('گروه عمومی') ||
+    /\s@\s/.test(text)
+  ) {
     return 'chat';
   }
 
@@ -295,8 +304,11 @@ export function parseNotificationDeepLink(
     if (extraData.chequeId && !result.chequeId) result.chequeId = String(extraData.chequeId);
     if (extraData.ticketId && !result.ticketId) result.ticketId = String(extraData.ticketId);
     if (extraData.pv && !result.pv) result.pv = String(extraData.pv);
+    if (extraData.senderUsername && !result.pv && !extraData.group && !extraData.groupId) result.pv = String(extraData.senderUsername);
     if (extraData.group && !result.group) result.group = String(extraData.group);
+    if (extraData.groupId && !result.group) result.group = String(extraData.groupId);
     if (extraData.task && !result.task) result.task = String(extraData.task);
+    if (extraData.taskId && !result.task) result.task = String(extraData.taskId);
   }
 
   // 3. Smart fallback extraction from notification Title / Body when URL lacks IDs
@@ -353,12 +365,17 @@ export function parseNotificationDeepLink(
         result.ticketId = tMatch[1];
       }
     } else if (tab === 'chat' && !result.pv && !result.group && !result.task) {
-      const senderMatch =
-        normalizedTitle.match(/پیام\s+(?:جدید\s+)?از\s+([^\n|@]+)/) ||
-        normalizedTitle.match(/منشن\s+جدید:\s*([^\n|]+?)\s+در\s+گفتگو/) ||
-        combinedText.match(/پیام\s+(?:جدید\s+)?از\s+([^\n:|@]+)/);
-      if (senderMatch && senderMatch[1]) {
-        result.pv = senderMatch[1].trim();
+      const groupTitleMatch = normalizedTitle.match(/^.+?\s+@\s+([^\n|]+)$/);
+      if (groupTitleMatch && groupTitleMatch[1]) {
+        result.groupNameHint = groupTitleMatch[1].trim();
+      } else {
+        const senderMatch =
+          normalizedTitle.match(/پیام\s+(?:جدید\s+)?از\s+([^\n|@]+)/) ||
+          normalizedTitle.match(/منشن\s+جدید:\s*([^\n|]+?)\s+در\s+گفتگو/) ||
+          combinedText.match(/پیام\s+(?:جدید\s+)?از\s+([^\n:|@]+)/);
+        if (senderMatch && senderMatch[1]) {
+          result.pv = senderMatch[1].trim();
+        }
       }
     }
   }
