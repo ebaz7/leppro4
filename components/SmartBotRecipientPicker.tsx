@@ -337,75 +337,60 @@ export const SmartBotRecipientPicker: React.FC<SmartBotRecipientPickerProps> = (
     // 3. SYSTEM DEFAULT BOT GROUPS & CHANNELS
     if (settings) {
       const s = settings as any;
-      // Bale Groups
-      if (s.baleGroupId) {
-        list.push({
-          id: 'grp_bale_main',
-          name: 'گروه اصلی بله (پیش‌فرض سیستم)',
-          detail: `شناسه: ${s.baleGroupId}`,
-          roleTitle: 'گروه بله',
-          platform: 'bale',
-          chatId: String(s.baleGroupId).trim(),
-          sourceType: 'group'
-        });
-      }
-      if (s.botAccountingGroupIdBale && s.botAccountingGroupIdBale !== s.baleGroupId) {
-        list.push({
-          id: 'grp_bale_acc',
-          name: 'گروه مالی و حسابداری بله',
-          detail: `شناسه: ${s.botAccountingGroupIdBale}`,
-          roleTitle: 'گروه مالی',
-          platform: 'bale',
-          chatId: String(s.botAccountingGroupIdBale).trim(),
-          sourceType: 'group'
-        });
-      }
-      if (s.dailySalesBaleGroupId && s.dailySalesBaleGroupId !== s.baleGroupId) {
-        list.push({
-          id: 'grp_bale_sales',
-          name: 'گروه گزارش فروش روزانه بله',
-          detail: `شناسه: ${s.dailySalesBaleGroupId}`,
-          roleTitle: 'گروه فروش',
-          platform: 'bale',
-          chatId: String(s.dailySalesBaleGroupId).trim(),
-          sourceType: 'group'
-        });
-      }
+      const pushSystemGroup = (
+        id: string,
+        name: string,
+        roleTitle: string,
+        platform: 'bale' | 'telegram' | 'whatsapp',
+        rawVal: unknown
+      ) => {
+        if (!rawVal) return;
+        String(rawVal)
+          .split(/[,،;\n\r]+/)
+          .map(x => x.trim())
+          .filter(Boolean)
+          .forEach((chatId, idx) => {
+            if (!list.some(r => r.platform === platform && r.chatId === chatId)) {
+              list.push({
+                id: idx === 0 ? id : `${id}_${idx}`,
+                name: idx === 0 ? name : `${name} (${idx + 1})`,
+                detail: `شناسه: ${chatId}`,
+                roleTitle,
+                platform,
+                chatId,
+                sourceType: 'group'
+              });
+            }
+          });
+      };
 
-      // Telegram Groups
-      if (s.telegramGroupId) {
-        list.push({
-          id: 'grp_tele_main',
-          name: 'گروه اصلی تلگرام (پیش‌فرض سیستم)',
-          detail: `شناسه: ${s.telegramGroupId}`,
-          roleTitle: 'گروه تلگرام',
-          platform: 'telegram',
-          chatId: String(s.telegramGroupId).trim(),
-          sourceType: 'group'
-        });
-      }
-      if (s.botAccountingGroupIdTele && s.botAccountingGroupIdTele !== s.telegramGroupId) {
-        list.push({
-          id: 'grp_tele_acc',
-          name: 'گروه مالی و حسابداری تلگرام',
-          detail: `شناسه: ${s.botAccountingGroupIdTele}`,
-          roleTitle: 'گروه مالی',
-          platform: 'telegram',
-          chatId: String(s.botAccountingGroupIdTele).trim(),
-          sourceType: 'group'
-        });
-      }
-      if (s.dailySalesTelegramGroupId && s.dailySalesTelegramGroupId !== s.telegramGroupId) {
-        list.push({
-          id: 'grp_tele_sales',
-          name: 'گروه گزارش فروش روزانه تلگرام',
-          detail: `شناسه: ${s.dailySalesTelegramGroupId}`,
-          roleTitle: 'گروه فروش',
-          platform: 'telegram',
-          chatId: String(s.dailySalesTelegramGroupId).trim(),
-          sourceType: 'group'
-        });
-      }
+      // Production Stats Groups
+      pushSystemGroup('grp_bale_prod', 'گروه آمار تولید بله', 'گروه تولید', 'bale', s.productionBaleGroupId);
+      pushSystemGroup('grp_bale_prod2', 'گروه آمار تولید ۲ بله', 'گروه تولید', 'bale', s.productionBaleGroupId2);
+      pushSystemGroup('grp_tele_prod', 'گروه آمار تولید تلگرام', 'گروه تولید', 'telegram', s.productionTelegramGroupId);
+      pushSystemGroup('grp_tele_prod2', 'گروه آمار تولید ۲ تلگرام', 'گروه تولید', 'telegram', s.productionTelegramGroupId2);
+      pushSystemGroup('grp_tele_factory', 'گروه کارخانه تلگرام', 'گروه تولید', 'telegram', s.factoryGroupId);
+      pushSystemGroup('grp_wa_prod', 'گروه آمار تولید واتساپ', 'گروه تولید', 'whatsapp', s.productionWhatsappGroupId);
+      pushSystemGroup('grp_wa_prod2', 'گروه آمار تولید ۲ واتساپ', 'گروه تولید', 'whatsapp', s.productionWhatsappGroupId2);
+
+      // Production Compare Groups
+      pushSystemGroup('grp_bale_prod_cmp', 'گروه مقایسه تولید بله', 'گروه مقایسه', 'bale', s.productionCompareBaleGroupId);
+      pushSystemGroup('grp_tele_prod_cmp', 'گروه مقایسه تولید تلگرام', 'گروه مقایسه', 'telegram', s.productionCompareTelegramGroupId);
+      pushSystemGroup('grp_wa_prod_cmp', 'گروه مقایسه تولید واتساپ', 'گروه مقایسه', 'whatsapp', s.productionCompareWhatsappGroupId);
+
+      // Main, Accounting, Sales & Warehouse Groups
+      pushSystemGroup('grp_bale_main', 'گروه اصلی بله (پیش‌فرض سیستم)', 'گروه بله', 'bale', s.baleGroupId);
+      pushSystemGroup('grp_bale_acc', 'گروه مالی و حسابداری بله', 'گروه مالی', 'bale', s.botAccountingGroupIdBale);
+      pushSystemGroup('grp_bale_sales', 'گروه گزارش فروش روزانه بله', 'گروه فروش', 'bale', s.dailySalesBaleGroupId);
+      pushSystemGroup('grp_bale_wh', 'گروه انبار بله', 'گروه انبار', 'bale', s.warehouseBaleGroupId);
+
+      pushSystemGroup('grp_tele_main', 'گروه اصلی تلگرام (پیش‌فرض سیستم)', 'گروه تلگرام', 'telegram', s.telegramGroupId);
+      pushSystemGroup('grp_tele_acc', 'گروه مالی و حسابداری تلگرام', 'گروه مالی', 'telegram', s.botAccountingGroupIdTele);
+      pushSystemGroup('grp_tele_sales', 'گروه گزارش فروش روزانه تلگرام', 'گروه فروش', 'telegram', s.dailySalesTelegramGroupId);
+      pushSystemGroup('grp_tele_wh', 'گروه انبار تلگرام', 'گروه انبار', 'telegram', s.warehouseTelegramGroupId);
+
+      pushSystemGroup('grp_wa_main', 'گروه اصلی واتساپ (پیش‌فرض سیستم)', 'گروه واتساپ', 'whatsapp', s.whatsappGroupId);
+      pushSystemGroup('grp_wa_wh', 'گروه انبار واتساپ', 'گروه انبار', 'whatsapp', s.warehouseWhatsappGroupId);
     }
 
     return list;

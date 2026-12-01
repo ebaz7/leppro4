@@ -13,22 +13,29 @@ import {
     Lock,
     Unlock,
     Layers,
-    PackageCheck
+    PackageCheck,
+    Users,
+    Printer,
+    Download
 } from 'lucide-react';
 import {
     ProductionMachine,
     ProductionLineGroup,
     ProductionPlanConfig,
-    ProductionYarnRun
+    ProductionYarnRun,
+    SystemSettings
 } from '../types';
 import toast from 'react-hot-toast';
 import { getEffectiveApiUrl } from '../services/apiService';
-import { exportReportHtmlSmart, generatePdfFromHtml } from '../utils/pdfGenerator';
+import { exportReportHtmlSmart, generatePdfFromHtml, printHtmlInPage } from '../utils/pdfGenerator';
+import { saveBlobAndOpenFile } from '../services/fileService';
+import { SmartBotRecipientPicker } from './SmartBotRecipientPicker';
 
 interface ProductionPlanManagerProps {
     dateFrom: string;
     dateTo: string;
     currentPlan: ProductionPlanConfig | null;
+    settings?: SystemSettings;
     availableGroups: string[]; // List of master groups from Sayan
     availableItems?: string[]; // List of live item/yarn names from Sayan
     onPlanUpdated?: (updatedPlan: ProductionPlanConfig, newIdealTargets?: any) => void;
@@ -255,6 +262,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
     dateFrom,
     dateTo,
     currentPlan,
+    settings,
     availableGroups,
     availableItems = [],
     onPlanUpdated,
@@ -295,6 +303,12 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
     const [reportMachineKey, setReportMachineKey] = useState<string>('');
     const [isSendingBot, setIsSendingBot] = useState(false);
     const [isExportingPdf, setIsExportingPdf] = useState(false);
+    const [botTargetMode, setBotTargetMode] = useState<'default' | 'custom'>('default');
+    const [botPlatforms, setBotPlatforms] = useState<('telegram' | 'bale' | 'whatsapp')[]>(['bale', 'telegram', 'whatsapp']);
+    const [customTeleIds, setCustomTeleIds] = useState<string[]>([]);
+    const [customBaleIds, setCustomBaleIds] = useState<string[]>([]);
+    const [customWaIds, setCustomWaIds] = useState<string[]>([]);
+    const [botCustomNote, setBotCustomNote] = useState<string>('');
 
     // Sync local state when a new currentPlan is loaded from server (e.g., date range changed)
     useEffect(() => {
@@ -730,7 +744,7 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         }
     };
 
-    // Build Comprehensive / Line / Single-Machine RTL A4 PDF HTML + Caption
+    // Build Executive / Managerial Paginated A4 Landscape HTML + Caption
     const buildPlanReportPayload = (
         overrideScope?: 'factory' | 'line' | 'machine',
         overrideMachineKey?: string
@@ -739,12 +753,14 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         const machineKey = overrideMachineKey || reportMachineKey;
 
         let targetGroups: ProductionLineGroup[] = [];
-        let scopeTitle = 'گزارش جامع پلن و ظرفیت تولید کل کارخانه (تمامی خطوط و دستگاه‌ها)';
+        let scopeBadge = 'کل کارخانه';
+        let scopeTitle = 'گزارش مدیریتی برنامه‌ریزی و ظرفیت تولید کل کارخانه';
         let fileSlug = 'Full_Factory';
 
         if (scope === 'line' && currentGroup) {
             targetGroups = [currentGroup];
-            scopeTitle = `گزارش پلن و ظرفیت خط تولید: ${currentGroup.groupName}`;
+            scopeBadge = `خط ${currentGroup.groupName}`;
+            scopeTitle = `گزارش مدیریتی پلن و ظرفیت خط تولید: ${currentGroup.groupName}`;
             fileSlug = `Line_${currentGroup.groupName}`;
         } else if (scope === 'machine') {
             const match = allMachinesIndex.find(x => x.key === machineKey) || allMachinesIndex[0];
@@ -755,7 +771,8 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                     daysCount: parentGrp.daysCount,
                     machines: [match.machine]
                 }];
-                scopeTitle = `گزارش ظرفیت و برنامه تولید دستگاه ${match.machine.code} — ${match.machine.name} (خط ${parentGrp.groupName})`;
+                scopeBadge = `دستگاه ${match.machine.code || 'تکی'}`;
+                scopeTitle = `گزارش فنی و ظرفیت دستگاه ${match.machine.code} (${match.machine.name}) — خط ${parentGrp.groupName}`;
                 fileSlug = `Machine_${match.machine.code || 'Unit'}`;
             }
         } else {
@@ -767,7 +784,21 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         let summaryPositions = 0;
         let summaryDefective = 0;
         let summaryMachines = 0;
-        const itemRollup = new Map<string, { name: string; dailyKg: number; periodKg: number; pos: number; def: number }>();
+        let summaryActiveRuns = 0;
+
+        const itemRollup = new Map<string, { name: string; dailyKg: number; periodKg: number; pos: number; def: number; lines: Set<string> }>();
+        const lineOverviewList: {
+            groupName: string;
+            activeMachines: number;
+            runsCount: number;
+            pos: number;
+            def: number;
+            healthy: number;
+            effPct: number;
+            lineEffDays: number;
+            dailyKg: number;
+            periodKg: number;
+        }[] = [];
 
         const sectionsHtml = targetGroups.map(grp => {
             const lineEffDays = resolveEffectivePlanDays(grp.daysCount, planDays);
@@ -775,13 +806,18 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
             let linePeriodKg = 0;
             let linePositions = 0;
             let lineDefective = 0;
+            let lineActiveMachines = 0;
+            let lineRunsCount = 0;
 
             const rowsHtml = (grp.machines || []).map((rawM, mIdx) => {
                 const m = normalizeProductionMachine(rawM);
                 const mRuns = m.yarnRuns || [];
                 const machineEffDays = resolveEffectivePlanDays(m.daysCount, grp.daysCount, planDays);
                 const mActive = m.active !== false;
-                if (mActive) summaryMachines++;
+                if (mActive) {
+                    summaryMachines++;
+                    lineActiveMachines++;
+                }
 
                 let mDaily = 0;
                 let mPeriod = 0;
@@ -799,34 +835,44 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                     const effPct = calculateYarnRunEfficiencyPct(run);
 
                     if (rActive) {
+                        summaryActiveRuns++;
+                        lineRunsCount++;
                         mDaily += runDaily;
                         mPeriod += runPeriod;
                         mPos += pos;
                         mDef += def;
 
                         const itemKey = (run.yarnName || `نخ ${run.yarnCount || 0}`).trim();
-                        const prevItem = itemRollup.get(itemKey) || { name: itemKey, dailyKg: 0, periodKg: 0, pos: 0, def: 0 };
+                        const prevItem = itemRollup.get(itemKey) || { name: itemKey, dailyKg: 0, periodKg: 0, pos: 0, def: 0, lines: new Set<string>() };
                         prevItem.dailyKg += runDaily;
                         prevItem.periodKg += runPeriod;
                         prevItem.pos += pos;
                         prevItem.def += def;
+                        prevItem.lines.add(grp.groupName);
                         itemRollup.set(itemKey, prevItem);
                     }
 
                     return `
-                        <tr class="${rActive ? '' : 'inactive-row'}">
-                            ${rIdx === 0 ? `<td rowspan="${mRuns.length}" class="machine-cell"><strong>${mIdx + 1}</strong></td>` : ''}
-                            ${rIdx === 0 ? `<td rowspan="${mRuns.length}" class="machine-cell"><div class="mono code-badge">${escapeHtml(m.code)}</div><div class="machine-name">${escapeHtml(m.name)}</div><div class="meta">پوزیشن کل: ${Number(m.positionsCount || 0).toLocaleString('fa-IR')} | بازه دستگاه: ${machineEffDays} روز</div></td>` : ''}
-                            <td class="text-right"><strong>${escapeHtml(run.yarnName || `نخ ${run.yarnCount}`)}</strong>${!rActive ? ' <span class="badge-off">(خاموش)</span>' : ''}</td>
-                            <td class="mono">${Number(run.yarnCount || 0).toLocaleString('fa-IR')}</td>
-                            <td class="mono">${pos.toLocaleString('fa-IR')}</td>
-                            <td class="mono ${def > 0 ? 'text-rose' : ''}">${def.toLocaleString('fa-IR')}</td>
-                            <td class="mono">${healthy.toLocaleString('fa-IR')}</td>
-                            <td class="mono"><strong>${effPct.toFixed(1)}%</strong>${run.manualEfficiency ? ' <small>(دستی)</small>' : ''}</td>
-                            <td class="mono">${Number(run.speedMpm || 0).toLocaleString('fa-IR')}</td>
-                            <td class="mono">${runDays.toLocaleString('fa-IR')} روز</td>
-                            <td class="mono text-emerald"><strong>${Math.round(runDaily).toLocaleString('fa-IR')}</strong></td>
-                            <td class="mono text-indigo"><strong>${Math.round(runPeriod).toLocaleString('fa-IR')}</strong></td>
+                        <tr class="${rActive ? (mIdx % 2 === 0 ? 'row-even' : 'row-odd') : 'inactive-row'}">
+                            ${rIdx === 0 ? `<td rowspan="${mRuns.length}" class="machine-cell num-col"><strong>${(mIdx + 1).toLocaleString('fa-IR')}</strong></td>` : ''}
+                            ${rIdx === 0 ? `
+                                <td rowspan="${mRuns.length}" class="machine-cell text-right">
+                                    <div class="machine-title-line">
+                                        <span class="code-badge">${escapeHtml(m.code)}</span>
+                                        <span class="machine-name">${escapeHtml(m.name)}</span>
+                                    </div>
+                                    <div class="machine-meta">کل پوزیشن: ${Number(m.positionsCount || 0).toLocaleString('fa-IR')} &bull; بازه: ${machineEffDays.toLocaleString('fa-IR')} روز</div>
+                                </td>` : ''}
+                            <td class="text-right yarn-col"><strong>${escapeHtml(run.yarnName || `نخ ${run.yarnCount}`)}</strong>${!rActive ? ' <span class="badge-off">(توقف)</span>' : ''}</td>
+                            <td class="mono nowrap">${Number(run.yarnCount || 0).toLocaleString('fa-IR')}</td>
+                            <td class="mono nowrap">${pos.toLocaleString('fa-IR')}</td>
+                            <td class="mono nowrap ${def > 0 ? 'text-rose' : 'text-muted'}">${def.toLocaleString('fa-IR')}</td>
+                            <td class="mono nowrap">${healthy.toLocaleString('fa-IR')}</td>
+                            <td class="mono nowrap"><strong>${effPct.toFixed(1)}%</strong>${run.manualEfficiency ? '<span class="eff-manual">*</span>' : ''}</td>
+                            <td class="mono nowrap">${Number(run.speedMpm || 0).toLocaleString('fa-IR')}</td>
+                            <td class="mono nowrap">${runDays.toLocaleString('fa-IR')} روز</td>
+                            <td class="mono nowrap text-emerald"><strong>${Math.round(runDaily).toLocaleString('fa-IR')}</strong></td>
+                            <td class="mono nowrap text-indigo"><strong>${Math.round(runPeriod).toLocaleString('fa-IR')}</strong></td>
                         </tr>
                     `;
                 }).join('');
@@ -840,14 +886,14 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
 
                 const mSubRow = mRuns.length > 1
                     ? `<tr class="machine-subtotal">
-                        <td colspan="4" class="text-right">جمع دستگاه ${escapeHtml(m.code)} (${escapeHtml(m.name)})</td>
-                        <td class="mono">${mPos.toLocaleString('fa-IR')}</td>
-                        <td class="mono ${mDef > 0 ? 'text-rose' : ''}">${mDef.toLocaleString('fa-IR')}</td>
-                        <td class="mono">${Math.max(0, mPos - mDef).toLocaleString('fa-IR')}</td>
-                        <td class="mono">${mPos > 0 ? (((mPos - mDef) / mPos) * 100).toFixed(1) : '0.0'}%</td>
+                        <td colspan="4" class="text-right">جمع کل دستگاه ${escapeHtml(m.code)} (${escapeHtml(m.name)})</td>
+                        <td class="mono nowrap">${mPos.toLocaleString('fa-IR')}</td>
+                        <td class="mono nowrap ${mDef > 0 ? 'text-rose' : ''}">${mDef.toLocaleString('fa-IR')}</td>
+                        <td class="mono nowrap">${Math.max(0, mPos - mDef).toLocaleString('fa-IR')}</td>
+                        <td class="mono nowrap">${mPos > 0 ? (((mPos - mDef) / mPos) * 100).toFixed(1) : '0.0'}%</td>
                         <td colspan="2"></td>
-                        <td class="mono">${Math.round(mDaily).toLocaleString('fa-IR')}</td>
-                        <td class="mono">${Math.round(mPeriod).toLocaleString('fa-IR')}</td>
+                        <td class="mono nowrap">${Math.round(mDaily).toLocaleString('fa-IR')}</td>
+                        <td class="mono nowrap">${Math.round(mPeriod).toLocaleString('fa-IR')}</td>
                     </tr>`
                     : '';
 
@@ -858,35 +904,50 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
             summaryPeriodKg += linePeriodKg;
             summaryPositions += linePositions;
             summaryDefective += lineDefective;
-            const lineEff = linePositions > 0 ? (((linePositions - lineDefective) / linePositions) * 100).toFixed(1) : '100.0';
+            const lineHealthy = Math.max(0, linePositions - lineDefective);
+            const lineEffPctNum = linePositions > 0 ? ((lineHealthy / linePositions) * 100) : 100;
+
+            lineOverviewList.push({
+                groupName: grp.groupName,
+                activeMachines: lineActiveMachines,
+                runsCount: lineRunsCount,
+                pos: linePositions,
+                def: lineDefective,
+                healthy: lineHealthy,
+                effPct: lineEffPctNum,
+                lineEffDays,
+                dailyKg: lineDailyKg,
+                periodKg: linePeriodKg
+            });
 
             return `
                 <section class="line-section">
                     <div class="line-header">
-                        <div>
-                            <span class="line-badge">خط تولید / گروه کالایی: ${escapeHtml(grp.groupName)}</span>
-                            <span class="line-meta">بازه پیش‌فرض خط: ${lineEffDays.toLocaleString('fa-IR')} روز | پوزیشن سالم: ${Math.max(0, linePositions - lineDefective).toLocaleString('fa-IR')} از ${linePositions.toLocaleString('fa-IR')} (بازدهی ${lineEff}%)</span>
+                        <div class="line-header-right">
+                            <span class="line-badge">${escapeHtml(grp.groupName)}</span>
+                            <span class="line-meta">${lineActiveMachines.toLocaleString('fa-IR')} دستگاه فعال &bull; بازه پیش‌فرض خط: ${lineEffDays.toLocaleString('fa-IR')} روز &bull; پوزیشن سالم: ${lineHealthy.toLocaleString('fa-IR')} از ${linePositions.toLocaleString('fa-IR')} (بازدهی ${lineEffPctNum.toFixed(1)}%)</span>
                         </div>
                         <div class="line-totals">
-                            روزانه: <strong>${Math.round(lineDailyKg).toLocaleString('fa-IR')} kg</strong> &nbsp;|&nbsp;
-                            دوره: <strong>${Math.round(linePeriodKg).toLocaleString('fa-IR')} kg</strong>
+                            <span>روزانه: <strong>${Math.round(lineDailyKg).toLocaleString('fa-IR')} kg</strong></span>
+                            <span class="sep">|</span>
+                            <span>کل دوره: <strong>${Math.round(linePeriodKg).toLocaleString('fa-IR')} kg</strong></span>
                         </div>
                     </div>
                     <table>
                         <thead>
                             <tr>
-                                <th style="width:28px">#</th>
-                                <th style="width:140px">دستگاه</th>
-                                <th>نام نخ / کالا</th>
-                                <th style="width:52px">نمره (D)</th>
-                                <th style="width:56px">پوزیشن</th>
-                                <th style="width:52px">معیوب</th>
-                                <th style="width:52px">سالم</th>
-                                <th style="width:58px">بازدهی</th>
-                                <th style="width:58px">سرعت</th>
-                                <th style="width:56px">بازه</th>
-                                <th style="width:74px">روزانه (kg)</th>
-                                <th style="width:82px">دوره (kg)</th>
+                                <th style="width:3%">#</th>
+                                <th style="width:18%">دستگاه</th>
+                                <th style="width:20%">نام نخ / کالا</th>
+                                <th style="width:6%">نمره</th>
+                                <th style="width:7%">پوزیشن</th>
+                                <th style="width:6%">معیوب</th>
+                                <th style="width:6%">سالم</th>
+                                <th style="width:7%">بازدهی</th>
+                                <th style="width:7%">سرعت</th>
+                                <th style="width:6%">بازه</th>
+                                <th style="width:7%">روزانه (kg)</th>
+                                <th style="width:7%">دوره (kg)</th>
                             </tr>
                         </thead>
                         <tbody>
@@ -897,171 +958,413 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
             `;
         }).join('');
 
-        const overallEff = summaryPositions > 0 ? (((summaryPositions - summaryDefective) / summaryPositions) * 100).toFixed(2) : '100.00';
+        const summaryHealthy = Math.max(0, summaryPositions - summaryDefective);
+        const overallEff = summaryPositions > 0 ? ((summaryHealthy / summaryPositions) * 100).toFixed(2) : '100.00';
+
+        // Executive Cross-Line Overview Table (shown for multi-line / full factory report)
+        const executiveLinesSummaryHtml = (scope === 'factory' && lineOverviewList.length > 1)
+            ? `
+                <section class="exec-overview">
+                    <div class="section-heading">خلاصه مدیریتی مقایسه خطوط تولید کارخانه</div>
+                    <table>
+                        <thead>
+                            <tr>
+                                <th style="width:4%">#</th>
+                                <th style="width:20%">خط تولید / گروه کالایی</th>
+                                <th style="width:8%">دستگاه فعال</th>
+                                <th style="width:7%">ردیف نخ</th>
+                                <th style="width:9%">پوزیشن کل</th>
+                                <th style="width:7%">معیوب</th>
+                                <th style="width:8%">سالم</th>
+                                <th style="width:8%">بازدهی خط</th>
+                                <th style="width:7%">بازه خط</th>
+                                <th style="width:9%">روزانه (kg)</th>
+                                <th style="width:9%">دوره (kg)</th>
+                                <th style="width:4%">سهم</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${lineOverviewList.map((lo, idx) => {
+                                const sharePct = summaryPeriodKg > 0 ? (lo.periodKg / summaryPeriodKg) * 100 : 0;
+                                return `
+                                    <tr>
+                                        <td class="mono">${(idx + 1).toLocaleString('fa-IR')}</td>
+                                        <td class="text-right"><strong>${escapeHtml(lo.groupName)}</strong></td>
+                                        <td class="mono nowrap">${lo.activeMachines.toLocaleString('fa-IR')}</td>
+                                        <td class="mono nowrap">${lo.runsCount.toLocaleString('fa-IR')}</td>
+                                        <td class="mono nowrap">${lo.pos.toLocaleString('fa-IR')}</td>
+                                        <td class="mono nowrap ${lo.def > 0 ? 'text-rose' : 'text-muted'}">${lo.def.toLocaleString('fa-IR')}</td>
+                                        <td class="mono nowrap">${lo.healthy.toLocaleString('fa-IR')}</td>
+                                        <td class="mono nowrap"><strong>${lo.effPct.toFixed(1)}%</strong></td>
+                                        <td class="mono nowrap">${lo.lineEffDays.toLocaleString('fa-IR')} روز</td>
+                                        <td class="mono nowrap text-emerald"><strong>${Math.round(lo.dailyKg).toLocaleString('fa-IR')}</strong></td>
+                                        <td class="mono nowrap text-indigo"><strong>${Math.round(lo.periodKg).toLocaleString('fa-IR')}</strong></td>
+                                        <td class="mono nowrap">${sharePct.toFixed(0)}%</td>
+                                    </tr>
+                                `;
+                            }).join('')}
+                        </tbody>
+                        <tfoot>
+                            <tr class="grand-total-row">
+                                <td colspan="2" class="text-right">جمع کل ظرفیت مهندسی کارخانه</td>
+                                <td class="mono nowrap">${summaryMachines.toLocaleString('fa-IR')}</td>
+                                <td class="mono nowrap">${summaryActiveRuns.toLocaleString('fa-IR')}</td>
+                                <td class="mono nowrap">${summaryPositions.toLocaleString('fa-IR')}</td>
+                                <td class="mono nowrap text-rose">${summaryDefective.toLocaleString('fa-IR')}</td>
+                                <td class="mono nowrap">${summaryHealthy.toLocaleString('fa-IR')}</td>
+                                <td class="mono nowrap">${overallEff}%</td>
+                                <td class="mono nowrap">${planDays.toLocaleString('fa-IR')} روز</td>
+                                <td class="mono nowrap">${Math.round(summaryDailyKg).toLocaleString('fa-IR')}</td>
+                                <td class="mono nowrap">${Math.round(summaryPeriodKg).toLocaleString('fa-IR')}</td>
+                                <td class="mono nowrap">100%</td>
+                            </tr>
+                        </tfoot>
+                    </table>
+                </section>
+            `
+            : '';
+
         const itemsSummaryRows = Array.from(itemRollup.values())
             .sort((a, b) => b.periodKg - a.periodKg)
             .map((it, i) => `
                 <tr>
-                    <td class="mono">${i + 1}</td>
+                    <td class="mono">${(i + 1).toLocaleString('fa-IR')}</td>
                     <td class="text-right"><strong>${escapeHtml(it.name)}</strong></td>
-                    <td class="mono">${it.pos.toLocaleString('fa-IR')}</td>
-                    <td class="mono ${it.def > 0 ? 'text-rose' : ''}">${it.def.toLocaleString('fa-IR')}</td>
-                    <td class="mono">${Math.max(0, it.pos - it.def).toLocaleString('fa-IR')}</td>
-                    <td class="mono">${Math.round(it.dailyKg).toLocaleString('fa-IR')}</td>
-                    <td class="mono"><strong>${Math.round(it.periodKg).toLocaleString('fa-IR')}</strong></td>
+                    <td class="text-right text-muted">${escapeHtml(Array.from(it.lines).join('، '))}</td>
+                    <td class="mono nowrap">${it.pos.toLocaleString('fa-IR')}</td>
+                    <td class="mono nowrap ${it.def > 0 ? 'text-rose' : 'text-muted'}">${it.def.toLocaleString('fa-IR')}</td>
+                    <td class="mono nowrap">${Math.max(0, it.pos - it.def).toLocaleString('fa-IR')}</td>
+                    <td class="mono nowrap text-emerald"><strong>${Math.round(it.dailyKg).toLocaleString('fa-IR')}</strong></td>
+                    <td class="mono nowrap text-indigo"><strong>${Math.round(it.periodKg).toLocaleString('fa-IR')}</strong></td>
                 </tr>
             `).join('');
 
         const dateRangeText = dateFrom ? (dateTo && dateTo !== dateFrom ? `${dateFrom} تا ${dateTo}` : dateFrom) : 'بازه فعال سیستم';
+        const nowShamsi = `${new Date().toLocaleDateString('fa-IR')} — ${new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' })}`;
+        const companyTitle = settings?.appName ? String(settings.appName) : 'گزارش رسمی برنامه‌ریزی و مهندسی تولید';
+
         const html = `<!DOCTYPE html>
 <html dir="rtl" lang="fa">
 <head>
 <meta charset="utf-8" />
 <title>${escapeHtml(scopeTitle)}</title>
 <style>
-    @page { size: A4 landscape; margin: 7mm 8mm; }
+    @page {
+        size: A4 landscape;
+        margin: 9mm 9mm 11mm 9mm;
+    }
     * { box-sizing: border-box; }
     body {
-        font-family: 'Vazirmatn', Tahoma, Arial, sans-serif;
+        font-family: 'Vazirmatn', 'Tahoma', Arial, sans-serif;
         direction: rtl;
         color: #0f172a;
         background: #ffffff;
         margin: 0;
-        padding: 8px;
-        font-size: 10px;
-        line-height: 1.45;
+        padding: 0;
+        font-size: 9.5px;
+        line-height: 1.4;
+        -webkit-print-color-adjust: exact;
+        print-color-adjust: exact;
     }
-    .doc-header {
-        background: linear-gradient(135deg, #0f172a, #1e1b4b);
-        color: #ffffff;
-        padding: 12px 16px;
-        border-radius: 10px;
+    .exec-banner {
+        border: 1.5px solid #1e293b;
+        border-top: 5px solid #1e3a8a;
+        border-radius: 8px;
+        background: #f8fafc;
+        padding: 10px 14px;
         display: flex;
         justify-content: space-between;
         align-items: center;
+        gap: 12px;
         margin-bottom: 10px;
+        break-inside: avoid;
+        page-break-inside: avoid;
     }
-    .doc-title { font-size: 14px; font-weight: 900; margin: 0 0 3px 0; }
-    .doc-sub { font-size: 10px; color: #cbd5e1; margin: 0; }
+    .exec-brand {
+        font-size: 9px;
+        font-weight: 800;
+        color: #1e40af;
+        margin-bottom: 2px;
+    }
+    .doc-title {
+        font-size: 14px;
+        font-weight: 900;
+        color: #0f172a;
+        margin: 0 0 4px 0;
+    }
+    .doc-sub {
+        font-size: 9px;
+        color: #475569;
+        margin: 0;
+    }
+    .exec-meta-box {
+        text-align: left;
+        border-right: 1px solid #cbd5e1;
+        padding-right: 12px;
+        font-size: 9px;
+        color: #334155;
+        white-space: nowrap;
+    }
+    .scope-pill {
+        display: inline-block;
+        background: #1e3a8a;
+        color: #ffffff;
+        font-weight: 800;
+        font-size: 9px;
+        padding: 2px 8px;
+        border-radius: 4px;
+        margin-bottom: 4px;
+    }
     .kpi-grid {
         display: grid;
         grid-template-columns: repeat(5, 1fr);
         gap: 8px;
         margin-bottom: 12px;
+        break-inside: avoid;
+        page-break-inside: avoid;
     }
     .kpi-card {
         border: 1px solid #cbd5e1;
-        background: #f8fafc;
-        border-radius: 8px;
-        padding: 7px 10px;
+        border-top: 3px solid #3b82f6;
+        background: #ffffff;
+        border-radius: 7px;
+        padding: 7px 9px;
+        break-inside: avoid;
+        page-break-inside: avoid;
     }
-    .kpi-label { font-size: 9px; color: #475569; font-weight: 700; display: block; }
-    .kpi-val { font-size: 13px; font-weight: 900; color: #0f172a; margin-top: 2px; display: block; }
-    .line-section { margin-bottom: 12px; page-break-inside: avoid; }
+    .kpi-card.emerald { border-top-color: #059669; }
+    .kpi-card.indigo { border-top-color: #4338ca; }
+    .kpi-card.amber { border-top-color: #d97706; }
+    .kpi-card.rose { border-top-color: #e11d48; }
+    .kpi-label { font-size: 8.5px; color: #64748b; font-weight: 700; display: block; }
+    .kpi-val { font-size: 12.5px; font-weight: 900; color: #0f172a; margin-top: 3px; display: block; }
+    .kpi-sub { font-size: 8px; color: #475569; margin-top: 2px; display: block; }
+
+    .section-heading {
+        font-size: 10.5px;
+        font-weight: 900;
+        color: #0f172a;
+        border-right: 4px solid #1e40af;
+        padding-right: 7px;
+        margin: 0 0 6px 0;
+        break-after: avoid;
+        page-break-after: avoid;
+    }
+    .exec-overview { margin-bottom: 14px; break-inside: avoid; page-break-inside: avoid; }
+    .line-section { margin-bottom: 14px; }
     .line-header {
         background: #eff6ff;
-        border: 1px solid #bfdbfe;
-        border-radius: 7px 7px 0 0;
+        border: 1px solid #93c5fd;
+        border-bottom: none;
+        border-radius: 6px 6px 0 0;
         padding: 6px 10px;
         display: flex;
         justify-content: space-between;
         align-items: center;
-        flex-wrap: wrap;
-        gap: 6px;
+        gap: 8px;
+        break-inside: avoid;
+        page-break-inside: avoid;
+        break-after: avoid;
+        page-break-after: avoid;
     }
-    .line-badge { font-weight: 900; font-size: 11px; color: #1e3a8a; }
-    .line-meta { font-size: 9.5px; color: #475569; margin-right: 10px; }
-    .line-totals { font-size: 10.5px; color: #065f46; }
-    table { width: 100%; border-collapse: collapse; margin-bottom: 4px; }
-    th, td { border: 1px solid #cbd5e1; padding: 4px 5px; text-align: center; vertical-align: middle; }
-    th { background: #f1f5f9; font-weight: 900; color: #1e293b; font-size: 9.5px; }
-    .machine-cell { background: #f8fafc; text-align: right; }
-    .code-badge { font-weight: 900; color: #1d4ed8; font-size: 10px; }
-    .machine-name { font-weight: 700; font-size: 9.5px; color: #0f172a; }
-    .meta { font-size: 8.5px; color: #64748b; margin-top: 2px; }
-    .machine-subtotal td { background: #ecfdf5; font-weight: 800; color: #065f46; font-size: 9.5px; }
-    .inactive-row { opacity: 0.5; background: #f1f5f9; }
-    .badge-off { color: #b91c1c; font-size: 8.5px; }
+    .line-header-right { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .line-badge {
+        background: #1e3a8a;
+        color: #ffffff;
+        font-weight: 900;
+        font-size: 10px;
+        padding: 2px 8px;
+        border-radius: 4px;
+    }
+    .line-meta { font-size: 9px; color: #334155; font-weight: 600; }
+    .line-totals { font-size: 9.5px; color: #065f46; white-space: nowrap; }
+    .line-totals .sep { color: #94a3b8; margin: 0 5px; }
+
+    table {
+        width: 100%;
+        border-collapse: collapse;
+        table-layout: fixed;
+    }
+    thead { display: table-header-group; }
+    tfoot { display: table-row-group; }
+    tr {
+        break-inside: avoid;
+        page-break-inside: avoid;
+    }
+    th, td {
+        border: 1px solid #cbd5e1;
+        padding: 4px 4px;
+        text-align: center;
+        vertical-align: middle;
+        word-wrap: break-word;
+        overflow-wrap: break-word;
+    }
+    th {
+        background: #f1f5f9;
+        font-weight: 900;
+        color: #0f172a;
+        font-size: 8.8px;
+        border-bottom: 1.5px solid #94a3b8;
+    }
+    .row-even td { background: #ffffff; }
+    .row-odd td { background: #f8fafc; }
+    .machine-cell { background: #f8fafc !important; }
+    .num-col { font-size: 9px; color: #334155; }
+    .machine-title-line { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+    .code-badge {
+        font-family: Tahoma, Arial, sans-serif;
+        font-weight: 900;
+        color: #1d4ed8;
+        font-size: 8.8px;
+        background: #dbeafe;
+        padding: 1px 4px;
+        border-radius: 3px;
+        direction: ltr;
+    }
+    .machine-name { font-weight: 800; font-size: 9px; color: #0f172a; }
+    .machine-meta { font-size: 8px; color: #64748b; margin-top: 2px; }
+    .yarn-col { font-size: 9px; }
+    .machine-subtotal td {
+        background: #ecfdf5 !important;
+        font-weight: 800;
+        color: #065f46;
+        font-size: 8.8px;
+        border-top: 1px solid #6ee7b7;
+    }
+    .grand-total-row td {
+        background: #e0e7ff !important;
+        font-weight: 900;
+        color: #1e1b4b;
+        font-size: 9.2px;
+        border-top: 2px solid #4338ca;
+    }
+    .inactive-row td { opacity: 0.55; background: #f1f5f9 !important; }
+    .badge-off { color: #b91c1c; font-size: 8px; font-weight: 700; }
+    .eff-manual { color: #d97706; font-weight: 900; margin-right: 2px; }
     .text-right { text-align: right; }
+    .text-muted { color: #64748b; }
     .mono { font-family: Tahoma, Arial, sans-serif; direction: ltr; unicode-bidi: embed; }
+    .nowrap { white-space: nowrap; }
     .text-rose { color: #be123c; font-weight: 800; }
     .text-emerald { color: #047857; }
     .text-indigo { color: #3730a3; }
-    .items-summary { margin-top: 10px; page-break-inside: avoid; }
-    .items-summary h4 { margin: 0 0 6px 0; font-size: 11px; font-weight: 900; color: #0f172a; }
+
+    .items-summary { margin-top: 12px; }
+    .sign-footer {
+        margin-top: 16px;
+        border-top: 1.5px solid #cbd5e1;
+        padding-top: 10px;
+        display: grid;
+        grid-template-columns: repeat(3, 1fr);
+        gap: 16px;
+        text-align: center;
+        break-inside: avoid;
+        page-break-inside: avoid;
+    }
+    .sign-box {
+        border: 1px dashed #cbd5e1;
+        border-radius: 6px;
+        padding: 8px 10px 26px 10px;
+        background: #fafafa;
+        font-size: 9px;
+        font-weight: 800;
+        color: #334155;
+    }
 </style>
 </head>
 <body>
-    <div class="doc-header">
+    <header class="exec-banner">
         <div>
+            <div class="exec-brand">${escapeHtml(companyTitle)} &bull; سامانه هوشمند برنامه‌ریزی تولید</div>
             <h1 class="doc-title">${escapeHtml(scopeTitle)}</h1>
-            <p class="doc-sub">تاریخ / دوره مبنا: ${escapeHtml(dateRangeText)} | بازه پیش‌فرض کارخانه: ${planDays.toLocaleString('fa-IR')} روز | فرمول ظرفیت: (نمره × ۶۰ × ۲۴ × پوزیشن × سرعت) ÷ ۹٬۰۰۰٬۰۰۰ × بازدهی</p>
+            <p class="doc-sub">
+                دوره مبنا: <strong>${escapeHtml(dateRangeText)}</strong> &nbsp;|&nbsp;
+                بازه پیش‌فرض کارخانه: <strong>${planDays.toLocaleString('fa-IR')} روز</strong> &nbsp;|&nbsp;
+                فرمول ظرفیت: (نمره × ۶۰ × ۲۴ × پوزیشن × سرعت) ÷ ۹٬۰۰۰٬۰۰۰ × بازدهی خودکار
+            </p>
         </div>
-        <div style="text-align:left; font-size:9.5px; color:#e2e8f0">
-            <div>تعداد دستگاه فعال: <strong>${summaryMachines.toLocaleString('fa-IR')}</strong></div>
-            <div>بازدهی کلی پوزیشن‌ها: <strong>${overallEff}%</strong></div>
+        <div class="exec-meta-box">
+            <span class="scope-pill">${escapeHtml(scopeBadge)}</span>
+            <div>تاریخ تهیه: <strong>${escapeHtml(nowShamsi)}</strong></div>
+            <div>دستگاه فعال: <strong>${summaryMachines.toLocaleString('fa-IR')} دستگاه</strong> (${summaryActiveRuns.toLocaleString('fa-IR')} ردیف نخ)</div>
+        </div>
+    </header>
+
+    <div class="kpi-grid">
+        <div class="kpi-card emerald">
+            <span class="kpi-label">ظرفیت ایده‌آل روزانه</span>
+            <span class="kpi-val text-emerald">${Math.round(summaryDailyKg).toLocaleString('fa-IR')} کیلوگرم</span>
+            <span class="kpi-sub">معادل ${(summaryDailyKg / 1000).toFixed(2)} تن در روز</span>
+        </div>
+        <div class="kpi-card indigo">
+            <span class="kpi-label">ظرفیت ایده‌آل کل دوره</span>
+            <span class="kpi-val text-indigo">${Math.round(summaryPeriodKg).toLocaleString('fa-IR')} کیلوگرم</span>
+            <span class="kpi-sub">معادل ${(summaryPeriodKg / 1000).toFixed(2)} تن در بازه</span>
+        </div>
+        <div class="kpi-card">
+            <span class="kpi-label">پوزیشن سالم / تخصیص‌یافته</span>
+            <span class="kpi-val">${summaryHealthy.toLocaleString('fa-IR')} از ${summaryPositions.toLocaleString('fa-IR')}</span>
+            <span class="kpi-sub">${summaryMachines.toLocaleString('fa-IR')} دستگاه و ${summaryActiveRuns.toLocaleString('fa-IR')} نوع نخ فعال</span>
+        </div>
+        <div class="kpi-card rose">
+            <span class="kpi-label">جمع پوزیشن معیوب</span>
+            <span class="kpi-val text-rose">${summaryDefective.toLocaleString('fa-IR')} پوزیشن</span>
+            <span class="kpi-sub">${summaryPositions > 0 ? ((summaryDefective / summaryPositions) * 100).toFixed(2) : '0.00'}% توقف پوزیشن</span>
+        </div>
+        <div class="kpi-card amber">
+            <span class="kpi-label">راندمان مهندسی (بازدهی)</span>
+            <span class="kpi-val">${overallEff}%</span>
+            <span class="kpi-sub">محاسبه خودکار از پوزیشن سالم</span>
         </div>
     </div>
 
-    <div class="kpi-grid">
-        <div class="kpi-card">
-            <span class="kpi-label">تولید ایده‌آل روزانه (محدوده گزارش)</span>
-            <span class="kpi-val text-emerald">${Math.round(summaryDailyKg).toLocaleString('fa-IR')} kg</span>
-        </div>
-        <div class="kpi-card">
-            <span class="kpi-label">تولید ایده‌آل کل دوره</span>
-            <span class="kpi-val text-indigo">${Math.round(summaryPeriodKg).toLocaleString('fa-IR')} kg</span>
-        </div>
-        <div class="kpi-card">
-            <span class="kpi-label">پوزیشن تخصیص‌یافته / سالم</span>
-            <span class="kpi-val">${Math.max(0, summaryPositions - summaryDefective).toLocaleString('fa-IR')} از ${summaryPositions.toLocaleString('fa-IR')}</span>
-        </div>
-        <div class="kpi-card">
-            <span class="kpi-label">جمع پوزیشن معیوب</span>
-            <span class="kpi-val text-rose">${summaryDefective.toLocaleString('fa-IR')} پوزیشن</span>
-        </div>
-        <div class="kpi-card">
-            <span class="kpi-label">بازدهی خودکار محاسبه‌شده</span>
-            <span class="kpi-val">${overallEff}%</span>
-        </div>
-    </div>
+    ${executiveLinesSummaryHtml}
 
     ${sectionsHtml}
 
     ${itemRollup.size > 0 ? `
-        <div class="items-summary">
-            <h4>خلاصه برنامه تولید به تفکیک هر نخ / کالا</h4>
+        <section class="items-summary">
+            <div class="section-heading">خلاصه برنامه تولید به تفکیک هر نخ / کالا</div>
             <table>
                 <thead>
                     <tr>
-                        <th style="width:32px">#</th>
-                        <th>نام نخ / کالا</th>
-                        <th style="width:85px">پوزیشن کل</th>
-                        <th style="width:85px">پوزیشن معیوب</th>
-                        <th style="width:85px">پوزیشن سالم</th>
-                        <th style="width:105px">ایده‌آل روزانه (kg)</th>
-                        <th style="width:115px">ایده‌آل کل دوره (kg)</th>
+                        <th style="width:4%">#</th>
+                        <th style="width:26%">نام نخ / کالا</th>
+                        <th style="width:20%">خطوط تولید</th>
+                        <th style="width:10%">پوزیشن کل</th>
+                        <th style="width:9%">معیوب</th>
+                        <th style="width:9%">سالم</th>
+                        <th style="width:11%">روزانه (kg)</th>
+                        <th style="width:11%">کل دوره (kg)</th>
                     </tr>
                 </thead>
                 <tbody>
                     ${itemsSummaryRows}
                 </tbody>
             </table>
-        </div>
+        </section>
     ` : ''}
+
+    <footer class="sign-footer">
+        <div class="sign-box">تهیه و تنظیم: واحد برنامه‌ریزی تولید</div>
+        <div class="sign-box">بررسی و تأیید فنی: مدیر تولید کارخانه</div>
+        <div class="sign-box">تصویب نهایی: مدیریت محترم عامل</div>
+    </footer>
 </body>
 </html>`;
 
         const safeSlug = fileSlug.replace(/[\\/:*?"<>|\s]+/g, '_');
         const filename = `Production_Plan_${safeSlug}_${(dateFrom || 'Active').replace(/[\\/]/g, '-')}.pdf`;
+        const extraNote = botCustomNote.trim() ? `\n📝 یادداشت: ${botCustomNote.trim()}` : '';
         const caption =
             `📋 ${scopeTitle}\n` +
             `🗓 دوره گزارش: ${dateRangeText} (پیش‌فرض ${planDays.toLocaleString('fa-IR')} روز)\n` +
-            `⚙️ دستگاه‌های فعال: ${summaryMachines.toLocaleString('fa-IR')} دستگاه\n` +
-            `🧩 پوزیشن سالم / کل: ${Math.max(0, summaryPositions - summaryDefective).toLocaleString('fa-IR')} از ${summaryPositions.toLocaleString('fa-IR')} (معیوب: ${summaryDefective.toLocaleString('fa-IR')})\n` +
+            `⚙️ ناوگان فعال: ${summaryMachines.toLocaleString('fa-IR')} دستگاه (${summaryActiveRuns.toLocaleString('fa-IR')} ردیف نخ)\n` +
+            `🧩 پوزیشن سالم / کل: ${summaryHealthy.toLocaleString('fa-IR')} از ${summaryPositions.toLocaleString('fa-IR')} (معیوب: ${summaryDefective.toLocaleString('fa-IR')})\n` +
             `📈 بازدهی مؤثر: ${overallEff}%\n` +
-            `🎯 ظرفیت ایده‌آل روزانه: ${Math.round(summaryDailyKg).toLocaleString('fa-IR')} kg\n` +
-            `🏭 ظرفیت ایده‌آل کل دوره: ${Math.round(summaryPeriodKg).toLocaleString('fa-IR')} kg`;
+            `🎯 ظرفیت ایده‌آل روزانه: ${Math.round(summaryDailyKg).toLocaleString('fa-IR')} kg (${(summaryDailyKg / 1000).toFixed(2)} تن)\n` +
+            `🏭 ظرفیت ایده‌آل کل دوره: ${Math.round(summaryPeriodKg).toLocaleString('fa-IR')} kg (${(summaryPeriodKg / 1000).toFixed(2)} تن)` +
+            extraNote;
 
         return { scope, scopeTitle, html, filename, caption };
     };
@@ -1071,30 +1374,89 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
         overrideMachineKey?: string
     ) => {
         setIsExportingPdf(true);
+        const loadingToast = toast.loading('در حال تولید PDF مدیریتی...');
         try {
             const payload = buildPlanReportPayload(overrideScope, overrideMachineKey);
-            await exportReportHtmlSmart(payload.html, payload.filename, 'landscape');
+            // 1. Preferred: Server-side Puppeteer vector paginated PDF (prevents row cutting)
+            try {
+                const renderRes = await fetch(getEffectiveApiUrl('/api/render-html-to-pdf'), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        html: payload.html,
+                        filename: payload.filename,
+                        landscape: true,
+                        orientation: 'landscape'
+                    })
+                });
+                if (renderRes.ok) {
+                    const renderData = await renderRes.json();
+                    if (renderData?.url) {
+                        const fileRes = await fetch(getEffectiveApiUrl(renderData.url));
+                        if (fileRes.ok) {
+                            const pdfBlob = await fileRes.blob();
+                            toast.dismiss(loadingToast);
+                            await saveBlobAndOpenFile(pdfBlob, payload.filename);
+                            return;
+                        }
+                    }
+                }
+            } catch (serverRenderErr) {
+                console.warn('Server PDF download fallback to client renderer:', serverRenderErr);
+            }
+
+            // 2. Fallback: Client-side export
+            toast.dismiss(loadingToast);
+            await exportReportHtmlSmart(payload.html, payload.filename, 'landscape', { downloadPdf: true });
         } catch (err: any) {
-            toast.error('خطا در تولید فایل PDF: ' + (err?.message || 'نامشخص'));
+            toast.error('خطا در تولید فایل PDF: ' + (err?.message || 'نامشخص'), { id: loadingToast });
         } finally {
             setIsExportingPdf(false);
         }
+    };
+
+    const handlePrintPlanDirect = (
+        overrideScope?: 'factory' | 'line' | 'machine',
+        overrideMachineKey?: string
+    ) => {
+        const payload = buildPlanReportPayload(overrideScope, overrideMachineKey);
+        printHtmlInPage(payload.html, 'landscape', payload.filename);
     };
 
     const handleSendPlanToBot = async (
         overrideScope?: 'factory' | 'line' | 'machine',
         overrideMachineKey?: string
     ) => {
+        const activeCustomTargets =
+            botTargetMode === 'custom'
+                ? {
+                      telegram: botPlatforms.includes('telegram') ? customTeleIds : [],
+                      bale: botPlatforms.includes('bale') ? customBaleIds : [],
+                      whatsapp: botPlatforms.includes('whatsapp') ? customWaIds : []
+                  }
+                : null;
+
+        const customTotalSelected = activeCustomTargets
+            ? activeCustomTargets.telegram.length + activeCustomTargets.bale.length + activeCustomTargets.whatsapp.length
+            : 0;
+
+        if (botTargetMode === 'custom' && customTotalSelected === 0) {
+            toast.error('لطفاً حداقل یک کاربر یا گروه را برای ارسال انتخاب کنید.');
+            return;
+        }
+
         setIsSendingBot(true);
-        const loadingToast = toast.loading('در حال تولید PDF و ارسال به گروه آمار تولید...');
+        const loadingToast = toast.loading(
+            botTargetMode === 'custom'
+                ? `در حال تولید PDF مدیریتی و ارسال به ${customTotalSelected} مخاطب / گروه...`
+                : 'در حال تولید PDF مدیریتی و ارسال به گروه آمار تولید...'
+        );
         try {
             const payload = buildPlanReportPayload(overrideScope, overrideMachineKey);
-            const blob = await generatePdfFromHtml(payload.html, payload.filename, { orientation: 'landscape' });
-            if (!blob) {
-                throw new Error('تولید فایل PDF با خطا مواجه شد.');
-            }
-            const pdfBase64 = await blobToBase64(blob);
-            const res = await fetch(getEffectiveApiUrl('/api/sayan/production-plan/send-bot'), {
+            const selectedPlats = botTargetMode === 'custom' ? botPlatforms : ['telegram', 'bale', 'whatsapp'];
+
+            // 1. Send HTML directly so server renders clean paginated vector PDF via Puppeteer
+            let res = await fetch(getEffectiveApiUrl('/api/sayan/production-plan/send-bot'), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -1102,13 +1464,37 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                     title: payload.scopeTitle,
                     caption: payload.caption,
                     filename: payload.filename,
-                    pdfBase64,
-                    selectedPlatforms: ['telegram', 'bale', 'whatsapp']
+                    html: payload.html,
+                    selectedPlatforms: selectedPlats,
+                    customTargets: activeCustomTargets
                 })
             });
-            const data = await res.json();
+            let data = await res.json();
+
+            // 2. If server Puppeteer couldn't render PDF on this host, fallback to client-side base64 PDF
+            if (!res.ok && res.status === 400 && String(data?.error || '').includes('محتوای PDF')) {
+                const fallbackBlob = await generatePdfFromHtml(payload.html, payload.filename, { orientation: 'landscape' });
+                if (fallbackBlob) {
+                    const pdfBase64 = await blobToBase64(fallbackBlob);
+                    res = await fetch(getEffectiveApiUrl('/api/sayan/production-plan/send-bot'), {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            scope: payload.scope,
+                            title: payload.scopeTitle,
+                            caption: payload.caption,
+                            filename: payload.filename,
+                            pdfBase64,
+                            selectedPlatforms: selectedPlats,
+                            customTargets: activeCustomTargets
+                        })
+                    });
+                    data = await res.json();
+                }
+            }
+
             if (data.success) {
-                toast.success(data.message || 'گزارش پلن تولید با موفقیت به گروه آمار تولید ارسال شد ✓', { id: loadingToast, duration: 5000 });
+                toast.success(data.message || 'گزارش PDF مدیریتی با موفقیت ارسال شد ✓', { id: loadingToast, duration: 5000 });
             } else {
                 toast.error(data.error || 'خطا در ارسال به ربات', { id: loadingToast, duration: 5000 });
             }
@@ -1862,8 +2248,18 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                             disabled={isExportingPdf}
                             className="bg-slate-800 hover:bg-slate-900 dark:bg-zinc-700 dark:hover:bg-zinc-600 text-white font-bold text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 shadow-sm transition-all cursor-pointer disabled:opacity-50"
                         >
-                            <FileText size={15} />
-                            <span>{isExportingPdf ? 'در حال آماده‌سازی...' : 'دانلود / چاپ PDF'}</span>
+                            <Download size={15} />
+                            <span>{isExportingPdf ? 'در حال آماده‌سازی...' : 'دانلود PDF مدیریتی'}</span>
+                        </button>
+
+                        <button
+                            type="button"
+                            onClick={() => handlePrintPlanDirect()}
+                            className="bg-white dark:bg-zinc-800 hover:bg-slate-100 dark:hover:bg-zinc-700 text-slate-700 dark:text-slate-200 border border-slate-300 dark:border-zinc-600 font-bold text-xs px-3 py-2 rounded-xl flex items-center gap-1.5 transition-all cursor-pointer"
+                            title="چاپ مستقیم گزارش"
+                        >
+                            <Printer size={15} />
+                            <span>چاپ</span>
                         </button>
 
                         <button
@@ -1873,9 +2269,124 @@ export const ProductionPlanManager: React.FC<ProductionPlanManagerProps> = ({
                             className="bg-gradient-to-r from-sky-600 to-blue-700 hover:from-sky-700 hover:to-blue-800 text-white font-extrabold text-xs px-4 py-2 rounded-xl flex items-center gap-1.5 shadow-md shadow-sky-600/20 transition-all cursor-pointer disabled:opacity-50"
                         >
                             <Send size={15} />
-                            <span>{isSendingBot ? 'در حال ارسال PDF...' : 'ارسال PDF به گروه آمار تولید'}</span>
+                            <span>
+                                {isSendingBot
+                                    ? 'در حال ارسال PDF...'
+                                    : botTargetMode === 'custom'
+                                        ? `ارسال به انتخاب‌شده‌ها (${customTeleIds.length + customBaleIds.length + customWaIds.length})`
+                                        : 'ارسال به گروه آمار تولید'}
+                            </span>
                         </button>
                     </div>
+                </div>
+
+                {/* Bot Recipient Mode Selector (Default Group vs System Users PV & Custom Groups) */}
+                <div className="bg-slate-50 dark:bg-zinc-800/60 border border-slate-200 dark:border-zinc-700 rounded-xl p-3 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2 text-xs font-black text-slate-800 dark:text-slate-100">
+                            <Users size={16} className="text-sky-600" />
+                            <span>مقصد ارسال در بات‌ها (گروه پیش‌فرض / اشخاص سیستم و گروه‌ها):</span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 bg-white dark:bg-zinc-900 p-1 rounded-xl border border-slate-200 dark:border-zinc-700">
+                            <button
+                                type="button"
+                                onClick={() => setBotTargetMode('default')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                                    botTargetMode === 'default'
+                                        ? 'bg-sky-600 text-white shadow-xs'
+                                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
+                                }`}
+                            >
+                                گروه پیش‌فرض آمار تولید
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setBotTargetMode('custom')}
+                                className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                                    botTargetMode === 'custom'
+                                        ? 'bg-indigo-600 text-white shadow-xs'
+                                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-zinc-800'
+                                }`}
+                            >
+                                انتخاب اشخاص سیستم (PV) و گروه‌ها
+                            </button>
+                        </div>
+                    </div>
+
+                    {botTargetMode === 'default' ? (
+                        <div className="text-[11px] text-slate-600 dark:text-slate-300 flex flex-wrap items-center gap-2 bg-white dark:bg-zinc-900/70 px-3 py-2 rounded-lg border border-slate-200 dark:border-zinc-700">
+                            <span>فایل PDF به شناسه‌های «گروه آمار تولید» ثبت‌شده در تنظیمات سیستم (تلگرام، بله و واتساپ) ارسال می‌شود.</span>
+                            {(settings?.productionTelegramGroupId || settings?.productionBaleGroupId || settings?.productionWhatsappGroupId) ? (
+                                <span className="text-emerald-700 dark:text-emerald-300 font-bold">
+                                    ✓ متصل به: {[
+                                        settings?.productionBaleGroupId ? 'بله' : null,
+                                        settings?.productionTelegramGroupId ? 'تلگرام' : null,
+                                        settings?.productionWhatsappGroupId ? 'واتساپ' : null
+                                    ].filter(Boolean).join('، ')}
+                                </span>
+                            ) : (
+                                <span className="text-amber-700 dark:text-amber-300 font-bold">
+                                    (برای ارسال به مدیران یا گروه‌های دیگر، گزینه «انتخاب اشخاص سیستم (PV) و گروه‌ها» را بزنید)
+                                </span>
+                            )}
+                        </div>
+                    ) : (
+                        <div className="space-y-3">
+                            {/* Platform Filter Pills */}
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300 ml-1">پیام‌رسان‌های فعال:</span>
+                                    {(['bale', 'telegram', 'whatsapp'] as const).map(plat => {
+                                        const active = botPlatforms.includes(plat);
+                                        const labelFa = plat === 'bale' ? 'بله' : plat === 'telegram' ? 'تلگرام' : 'واتساپ';
+                                        return (
+                                            <button
+                                                key={plat}
+                                                type="button"
+                                                onClick={() =>
+                                                    setBotPlatforms(prev =>
+                                                        prev.includes(plat)
+                                                            ? prev.length > 1
+                                                                ? prev.filter(p => p !== plat)
+                                                                : prev
+                                                            : [...prev, plat]
+                                                    )
+                                                }
+                                                className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-all cursor-pointer ${
+                                                    active
+                                                        ? 'bg-blue-600 text-white border-blue-600'
+                                                        : 'bg-white dark:bg-zinc-900 text-slate-600 dark:text-slate-300 border-slate-300 dark:border-zinc-600'
+                                                }`}
+                                            >
+                                                {active ? '✓ ' : ''}{labelFa}
+                                            </button>
+                                        );
+                                    })}
+                                </div>
+
+                                <input
+                                    type="text"
+                                    value={botCustomNote}
+                                    onChange={(e) => setBotCustomNote(e.target.value)}
+                                    placeholder="یادداشت کوتاه اختیاری در کپشن بات (مثلاً: جهت بررسی مدیریت)..."
+                                    className="w-full sm:w-80 bg-white dark:bg-zinc-900 border border-slate-300 dark:border-zinc-600 rounded-lg px-2.5 py-1 text-xs outline-none focus:ring-1 focus:ring-indigo-500"
+                                />
+                            </div>
+
+                            <SmartBotRecipientPicker
+                                selectedPlatforms={botPlatforms}
+                                selectedChatIdsTele={customTeleIds}
+                                selectedChatIdsBale={customBaleIds}
+                                selectedChatIdsWa={customWaIds}
+                                onChangeTele={setCustomTeleIds}
+                                onChangeBale={setCustomBaleIds}
+                                onChangeWa={setCustomWaIds}
+                                settings={settings}
+                                label="انتخاب مستقیم کاربران سامانه (پی‌وی شخصی) و گروه‌های مجاز:"
+                            />
+                        </div>
+                    )}
                 </div>
 
                 {/* Live Rollup Preview by Product / Yarn */}

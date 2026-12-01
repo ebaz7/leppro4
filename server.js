@@ -5502,38 +5502,72 @@ app.post('/api/sayan/production-plan/send-bot', async (req, res) => {
             title,
             caption,
             filename,
+            html,
             pdfBase64,
             selectedPlatforms,
             customTargets
         } = req.body || {};
 
-        if (!pdfBase64 || typeof pdfBase64 !== 'string') {
-            return res.status(400).json({ error: 'فایل PDF گزارش تولید ارسال نشده است.' });
+        let pdfBuffer = null;
+
+        // 1. Preferred: High-fidelity paginated vector PDF via server-side Puppeteer (prevents row slicing)
+        if (html && typeof html === 'string' && html.length <= 10 * 1024 * 1024) {
+            try {
+                if (Renderer && Renderer.generatePdfBuffer) {
+                    pdfBuffer = await Renderer.generatePdfBuffer(html, {
+                        landscape: true,
+                        forceOrientation: true,
+                        format: 'A4',
+                        printBackground: true,
+                        margin: { top: '8mm', right: '8mm', bottom: '10mm', left: '8mm' }
+                    });
+                }
+            } catch (renderErr) {
+                console.warn('[Send Production Plan] Server Puppeteer PDF fallback triggered:', renderErr.message);
+            }
         }
 
-        const cleanedBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
-        if (!cleanedBase64 || cleanedBase64.length > 35 * 1024 * 1024) {
-            return res.status(400).json({ error: 'حجم یا فرمت فایل PDF نامعتبر است.' });
+        // 2. Fallback: Client-generated base64 PDF
+        if ((!pdfBuffer || pdfBuffer.length < 100) && pdfBase64 && typeof pdfBase64 === 'string') {
+            const cleanedBase64 = pdfBase64.replace(/^data:application\/pdf;base64,/i, '').trim();
+            if (!cleanedBase64 || cleanedBase64.length > 35 * 1024 * 1024) {
+                return res.status(400).json({ error: 'حجم یا فرمت فایل PDF نامعتبر است.' });
+            }
+            pdfBuffer = Buffer.from(cleanedBase64, 'base64');
         }
 
-        const pdfBuffer = Buffer.from(cleanedBase64, 'base64');
         if (!pdfBuffer || pdfBuffer.length < 100) {
-            return res.status(400).json({ error: 'محتوای PDF نامعتبر است.' });
+            return res.status(400).json({ error: 'فایل یا محتوای PDF گزارش تولید برای ارسال آماده نیست.' });
         }
 
         const allowedPlatforms = Array.isArray(selectedPlatforms) && selectedPlatforms.length > 0
             ? selectedPlatforms.filter(p => ['telegram', 'bale', 'whatsapp'].includes(String(p)))
             : ['telegram', 'bale', 'whatsapp'];
 
+        // Check if caller explicitly supplied custom targets (groups or user PVs)
+        const hasCustomTargets = Boolean(
+            customTargets &&
+            (
+                (Array.isArray(customTargets) && customTargets.length > 0) ||
+                (typeof customTargets === 'object' &&
+                    !Array.isArray(customTargets) &&
+                    ['telegram', 'bale', 'whatsapp'].some(p =>
+                        Array.isArray(customTargets[p]) ? customTargets[p].length > 0 : Boolean(String(customTargets[p] || '').trim())
+                    ))
+            )
+        );
+
         const uniqueTargets = collectBotTargets(db, {
             category: 'production',
             platforms: allowedPlatforms,
-            customTargets: customTargets || null
+            customTargets: hasCustomTargets ? customTargets : null
         });
 
         if (uniqueTargets.length === 0) {
             return res.status(400).json({
-                error: 'هیچ شناسه گروه آمار تولید (تلگرام، بله یا واتساپ) در تنظیمات سیستم یافت نشد. لطفاً در «تنظیمات سیستم -> اطلاع‌رسانی ربات» شناسه گروه آمار تولید را وارد نمایید.'
+                error: hasCustomTargets
+                    ? 'هیچ گیرنده معتبری (کاربر سیستم یا گروه) برای پلتفرم‌های انتخاب‌شده یافت نشد.'
+                    : 'هیچ شناسه گروه آمار تولید (تلگرام، بله یا واتساپ) در تنظیمات سیستم یافت نشد. می‌توانید از گزینه «انتخاب اشخاص و گروه‌ها» مخاطب دلخواه را انتخاب کنید.'
             });
         }
 
@@ -5541,7 +5575,7 @@ app.post('/api/sayan/production-plan/send-bot', async (req, res) => {
             .replace(/[\\/:"*?<>|]+/g, '_')
             .trim();
         const safeFilename = rawName.toLowerCase().endsWith('.pdf') ? rawName : `${rawName}.pdf`;
-        const safeCaption = String(caption || title || 'گزارش جامع پلن و ظرفیت تولید').slice(0, 3500);
+        const safeCaption = String(caption || title || 'گزارش مدیریتی پلن و ظرفیت تولید').slice(0, 3500);
 
         let sentCount = 0;
         let lastError = null;
@@ -5574,14 +5608,14 @@ app.post('/api/sayan/production-plan/send-bot', async (req, res) => {
         }
 
         if (sentCount === 0) {
-            return res.status(400).json({ error: `ارسال فایل پلن به گروه آمار تولید ناموفق بود: ${lastError || 'خطای اتصال به ربات'}` });
+            return res.status(400).json({ error: `ارسال فایل پلن ناموفق بود: ${lastError || 'خطای اتصال به ربات'}` });
         }
 
         res.json({
             success: true,
             sentCount,
             totalTargets: uniqueTargets.length,
-            message: `گزارش PDF پلن تولید با موفقیت به ${sentCount} گروه آمار تولید در بات‌ها ارسال شد.`
+            message: `گزارش PDF مدیریتی پلن تولید با موفقیت به ${sentCount} گیرنده (گروه / کاربر) ارسال شد.`
         });
     } catch (e) {
         console.error('Send Production Plan Bot Error:', e);

@@ -10252,6 +10252,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                                         dateFrom={dateFrom}
                                         dateTo={dateTo}
                                         currentPlan={activeProdPlan}
+                                        settings={settings}
                                         availableGroups={prodLiveGroups && prodLiveGroups.length > 0 ? prodLiveGroups.map((g: any) => g.name || g.groupName || g) : ['dty یا پلی استر', 'POY', 'کش', 'اسپاندکس (کاور)', 'پلی استر شوایتر', 'نایلون', 'FDY', 'الیاف']}
                                         availableItems={prodLiveItems && prodLiveItems.length > 0 ? Array.from(new Set(prodLiveItems.map((it: any) => String(it.name || it.itemName || '').trim()).filter(Boolean))) : []}
                                         onPlanUpdated={(updatedPlan, newIdealTargets) => {
