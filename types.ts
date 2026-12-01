@@ -833,6 +833,66 @@ export interface MarketingCampaignRecord {
     createdAt: number;
 }
 
+export interface LotteryPrize {
+    id: string;
+    rank: number;
+    title: string;
+    winnerCount: number;
+}
+
+export interface LotteryCampaign {
+    id: string;
+    title: string;
+    description?: string;
+    prefix: string;
+    drawDateShamsi?: string;
+    targetPlatform: 'telegram' | 'bale' | 'both';
+    status: 'active' | 'closed' | 'drawn';
+    prizes: LotteryPrize[];
+    createdBy?: string;
+    createdAt: number;
+    updatedAt: number;
+}
+
+export interface LotteryCode {
+    id: string;
+    code: string;
+    campaignId: string;
+    status: 'unused' | 'redeemed' | 'void';
+    permitNumber?: string;
+    batchNote?: string;
+    redeemedByKey?: string;
+    customerName?: string;
+    customerMobile?: string;
+    maskedPhone?: string;
+    chatId?: string;
+    platform?: 'telegram' | 'bale' | 'web';
+    feedbackId?: string;
+    ticketSerial?: string;
+    redeemedAt?: number;
+    createdAt: number;
+}
+
+export interface LotteryDrawRecord {
+    id: string;
+    campaignId: string;
+    campaignTitle: string;
+    prizeId: string;
+    prizeTitle: string;
+    prizeRank?: number;
+    codeId: string;
+    code: string;
+    ticketSerial: string;
+    customerKey?: string;
+    customerName: string;
+    maskedPhone: string;
+    chatId?: string;
+    platform?: string;
+    notifiedAt?: number | null;
+    drawnBy?: string;
+    drawnAt: number;
+}
+
 
 export enum PaymentMethod {
   TRANSFER = 'حواله بانکی',

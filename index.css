@@ -1441,6 +1441,35 @@ tfoot th {
       pointer-events: auto !important;
       z-index: 9999 !important;
   }
+  #lottery-print-sheet,
+  #lottery-print-sheet * {
+      visibility: visible !important;
+      opacity: 1 !important;
+  }
+  #lottery-print-sheet {
+      position: absolute !important;
+      left: 0 !important;
+      top: 0 !important;
+      width: 100% !important;
+      margin: 0 !important;
+      padding: 4mm !important;
+      background: #ffffff !important;
+      color: #090d16 !important;
+      z-index: 99999999 !important;
+      overflow: visible !important;
+  }
+  .lottery-print-page {
+      page-break-after: always !important;
+      break-after: page !important;
+  }
+  .lottery-print-page:last-child {
+      page-break-after: auto !important;
+      break-after: auto !important;
+  }
+  .lottery-card-item {
+      page-break-inside: avoid !important;
+      break-inside: avoid !important;
+  }
 }
 
 /* --- CHAT UI FIXES --- */

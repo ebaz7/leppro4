@@ -596,20 +596,32 @@ export const SMART_SCHEMA_DDL_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_smart_backups_time ON smart_backups (created_at_ms DESC);`,
 ];
 
+const executeStatementsFast = async (client, statements) => {
+  try {
+    await client.query(statements.join('\n'));
+  } catch (_batchErr) {
+    await client.query('ROLLBACK').catch(() => {});
+    await client.query('BEGIN');
+    for (const stmt of statements) {
+      await client.query(stmt);
+    }
+  }
+};
+
 export async function applyIdempotentSmartSchema(pool, appUser = process.env.SQL_USER) {
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    for (const stmt of SMART_SCHEMA_DDL_STATEMENTS) {
-      await client.query(stmt);
-    }
+    await executeStatementsFast(client, SMART_SCHEMA_DDL_STATEMENTS);
     await client.query('COMMIT');
 
     if (appUser && /^[a-zA-Z0-9_]+$/.test(String(appUser))) {
       try {
-        await client.query(`GRANT USAGE, CREATE ON SCHEMA public TO "${appUser}";`);
-        await client.query(`GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "${appUser}";`);
-        await client.query(`GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "${appUser}";`);
+        await client.query(
+          `GRANT USAGE, CREATE ON SCHEMA public TO "${appUser}";
+           GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "${appUser}";
+           GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "${appUser}";`
+        );
       } catch {
         // Ignore privilege grant warnings if connected as non-superuser with existing table access
       }
@@ -630,19 +642,16 @@ export async function applyIdempotentErpSchema(pool, appUser = process.env.SQL_U
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
-    for (const stmt of ERP_SCHEMA_DDL_STATEMENTS) {
-      await client.query(stmt);
-    }
-    for (const stmt of SMART_SCHEMA_DDL_STATEMENTS) {
-      await client.query(stmt);
-    }
+    await executeStatementsFast(client, [...ERP_SCHEMA_DDL_STATEMENTS, ...SMART_SCHEMA_DDL_STATEMENTS]);
     await client.query('COMMIT');
 
     if (appUser && /^[a-zA-Z0-9_]+$/.test(String(appUser))) {
       try {
-        await client.query(`GRANT USAGE, CREATE ON SCHEMA public TO "${appUser}";`);
-        await client.query(`GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "${appUser}";`);
-        await client.query(`GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "${appUser}";`);
+        await client.query(
+          `GRANT USAGE, CREATE ON SCHEMA public TO "${appUser}";
+           GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO "${appUser}";
+           GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA public TO "${appUser}";`
+        );
       } catch {
         // Ignore privilege grant warnings if connected as non-superuser with existing table access
       }

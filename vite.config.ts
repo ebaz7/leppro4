@@ -65,7 +65,24 @@ export default defineConfig({
     port: 3000,
     hmr: false,
     watch: {
-      ignored: ['**/android/**', '**/*.cjs', '**/*.xlsx', '**/*.bat', '**/*.txt', '**/backups/**', '**/uploads/**'],
+      ignored: [
+        '**/android/**',
+        '**/dist/**',
+        '**/.puppeteer/**',
+        '**/wauth/**',
+        '**/downloads/**',
+        '**/public/downloads/**',
+        '**/public/tesseract/**',
+        '**/src-tauri/**',
+        '**/electron/**',
+        '**/*.cjs',
+        '**/*.xlsx',
+        '**/*.bat',
+        '**/*.txt',
+        '**/database*.json',
+        '**/backups/**',
+        '**/uploads/**'
+      ],
     },
   },
   build: {

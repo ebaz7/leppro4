@@ -8,11 +8,12 @@ import { saveBlobAndOpenFile, saveWorkbookAndOpen } from '../services/fileServic
 import { searchSayanPersons, SayanPersonResult } from '../services/sayanExitService';
 import { GoogleContactsImportModal } from './GoogleContactsImportModal';
 import { MarketingAnalyticsPanel } from './crm/MarketingAnalyticsPanel';
+import { LotteryStudioPanel } from './crm/LotteryStudioPanel';
 
 export default function SalesCRMModule() {
     const [contacts, setContacts] = useState<SalesContact[]>([]);
     const [botSubscribers, setBotSubscribers] = useState<any[]>([]);
-    const [activeTab, setActiveTab] = useState<'contacts' | 'broadcast' | 'birthday' | 'bot_leads' | 'marketing_analytics' | 'loyalty_360'>('contacts');
+    const [activeTab, setActiveTab] = useState<'contacts' | 'broadcast' | 'birthday' | 'bot_leads' | 'marketing_analytics' | 'loyalty_360' | 'lottery'>('contacts');
     const [template, setTemplate] = useState<BirthdayGreetingTemplate>({ text: 'تولدت مبارک عزیز!', isActive: true });
 
     // Lead Merge & Leads UI States
@@ -465,7 +466,7 @@ export default function SalesCRMModule() {
     return (
         <div className="space-y-5 animate-fade-in text-right dir-rtl p-2 md:p-4" dir="rtl">
             {/* Executive Hero Header */}
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-6 rounded-3xl shadow-xl border border-indigo-500/20">
+            <div className="no-print flex flex-col md:flex-row md:items-center justify-between gap-4 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white p-6 rounded-3xl shadow-xl border border-indigo-500/20">
                 <div className="flex items-center gap-3">
                     <div className="p-2.5 bg-indigo-600/30 text-indigo-300 rounded-2xl border border-indigo-400/30">
                         <Database size={26} />
@@ -528,7 +529,7 @@ export default function SalesCRMModule() {
             </div>
 
             {/* KPI Cards Row */}
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="no-print grid grid-cols-2 lg:grid-cols-4 gap-3">
                 <div className="glass-panel p-4 rounded-2xl border border-gray-200/70 dark:border-gray-800 bg-white/80 dark:bg-gray-900/80 flex items-center justify-between shadow-2xs">
                     <div>
                         <span className="text-[11px] font-bold text-gray-500 block">کل مخاطبین و مشتریان</span>
@@ -571,7 +572,7 @@ export default function SalesCRMModule() {
             </div>
 
             {/* Navigation Tabs */}
-            <div className="flex flex-wrap p-1.5 bg-gray-100 dark:bg-gray-800 rounded-2xl border border-gray-200/70 dark:border-gray-700 gap-1.5">
+            <div className="no-print flex flex-wrap p-1.5 bg-gray-100 dark:bg-gray-800 rounded-2xl border border-gray-200/70 dark:border-gray-700 gap-1.5">
                 <button 
                     onClick={() => setActiveTab('contacts')}
                     className={`flex-1 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all flex items-center justify-center gap-2 whitespace-nowrap ${
@@ -638,10 +639,21 @@ export default function SalesCRMModule() {
                 >
                     🏆 باشگاه مشتریان و پروفایل ۳۶۰
                 </button>
+                <button 
+                    onClick={() => setActiveTab('lottery')}
+                    className={`flex-1 py-2.5 px-4 rounded-xl text-xs sm:text-sm font-black transition-all whitespace-nowrap ${
+                        activeTab === 'lottery' 
+                            ? 'bg-white dark:bg-gray-900 text-emerald-700 dark:text-emerald-300 shadow-md' 
+                            : 'text-gray-500 hover:text-gray-800 dark:hover:text-gray-200'
+                    }`}
+                >
+                    🎟️ قرعه‌کشی و چاپ QR
+                </button>
             </div>
 
             {activeTab === 'marketing_analytics' && <MarketingAnalyticsPanel mode="analytics" />}
             {activeTab === 'loyalty_360' && <MarketingAnalyticsPanel mode="loyalty_360" />}
+            {activeTab === 'lottery' && <LotteryStudioPanel />}
 
             {/* TAB CONTENT: BROADCAST */}
             {activeTab === 'broadcast' && (
@@ -1284,7 +1296,7 @@ export default function SalesCRMModule() {
             )}
 
             {/* Subtab Back Trigger for Mobile Back Gesture/Button */}
-            {(activeTab === 'bot_leads' || activeTab === 'marketing_analytics' || activeTab === 'loyalty_360') && (
+            {(activeTab === 'bot_leads' || activeTab === 'marketing_analytics' || activeTab === 'loyalty_360' || activeTab === 'lottery') && (
                 <button 
                     data-subtab-back="true" 
                     onClick={() => setActiveTab('contacts')} 

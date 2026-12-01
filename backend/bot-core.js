@@ -20,6 +20,7 @@ import {
     LOYALTY_TIERS,
     LOYALTY_POINTS,
     SURVEY_TAXONOMY,
+    cleanPhone10,
     buildBotSurveyDeepLinks,
     createOrGetSurveyInvite,
     markSurveyInviteOpened,
@@ -28,6 +29,11 @@ import {
     hasRecentMarketingProfile,
     recordMarketingSurveySubmission
 } from './customer-marketing-service.js';
+import {
+    normalizeLotteryCodeInput,
+    validateLotteryCodeForEntry,
+    redeemLotteryCodeWithSurvey
+} from './lottery-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -253,6 +259,7 @@ const renderLoyaltyClubTextAndKeyboard = (db, platform, chatId, userId) => {
         (historyLines.length > 0 ? `\n📜 *آخرین تراکنش‌های امتیاز:*\n${historyLines.join('\n')}` : '');
 
     const inline_keyboard = [
+        [{ text: '🎟️ ثبت کد قرعه‌کشی', callback_data: 'GUEST_LOTTERY_ENTER' }],
         [{ text: '🧾 فاکتورهای فروش من (PDF)', callback_data: 'GUEST_MY_INVOICES' }, { text: '💰 مانده حساب من', callback_data: 'GUEST_BALANCE_REQUEST' }],
         [{ text: '⭐ ثبت نظرسنجی جدید (+۵۰ امتیاز)', callback_data: 'GUEST_SURVEY_PICK' }],
         [{ text: '🎁 لینک دعوت همکار (+۱۰۰ امتیاز)', callback_data: 'GUEST_REFERRAL' }],
@@ -262,9 +269,76 @@ const renderLoyaltyClubTextAndKeyboard = (db, platform, chatId, userId) => {
     return { msg, inline_keyboard, links };
 };
 
-const startInBotMarketingSurvey = async (platform, chatId, userId, permitNumber, sendFn, db, rawMsg = null) => {
+const startLotteryEntryFlow = async (platform, chatId, userId, rawCode, sendFn, db, rawMsg = null) => {
+    const cleanCode = normalizeLotteryCodeInput(rawCode);
+    const validation = validateLotteryCodeForEntry(db, cleanCode);
+
+    if (!sessions[chatId]) sessions[chatId] = { state: 'IDLE', data: {} };
+    const session = sessions[chatId];
+
+    if (!validation.valid) {
+        session.state = 'IDLE';
+        delete session.data.pendingLotteryCode;
+        delete session.data.pendingLotteryCampaignTitle;
+        return sendFn(chatId, `❌ ${validation.reason}`, {
+            reply_markup: {
+                inline_keyboard: [
+                    [{ text: '🔄 وارد کردن کد قرعه‌کشی دیگر', callback_data: 'GUEST_LOTTERY_ENTER' }],
+                    [{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]
+                ]
+            }
+        });
+    }
+
+    const { codeRecord, campaign } = validation;
+    const sub = ensureBotSubscriber(db, platform, userId || chatId, rawMsg);
+    session.data.pendingLotteryCode = codeRecord.code;
+    session.data.pendingLotteryCampaignTitle = campaign.title;
+
+    const existingName = String(sub?.fullName || sub?.messengerName || '').trim();
+    const existingPhone10 = cleanPhone10(sub?.mobile);
+
+    if (!existingName) {
+        session.state = 'GUEST_LOTTERY_REG_NAME';
+        return sendFn(
+            chatId,
+            `🎟️ *کد قرعه‌کشی \`${codeRecord.code}\` معتبر است!*\n🏆 جشنواره: *${campaign.title}*\n\nبرای ثبت شانس و تکمیل نظرسنجی اجباری، ابتدا *نام و نام خانوادگی (یا نام فروشگاه)* خود را ارسال کنید:`,
+            { reply_markup: { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'GUEST_MAIN' }]] } }
+        );
+    }
+
+    if (!existingPhone10) {
+        session.state = 'GUEST_LOTTERY_REG_MOBILE';
+        return sendFn(
+            chatId,
+            `🎟️ *کد قرعه‌کشی \`${codeRecord.code}\` معتبر است!*\n🏆 جشنواره: *${campaign.title}*\n\n📱 لطفاً *شماره موبایل معتبر* خود را وارد کنید (در قرعه‌کشی زنده فقط ۴ رقم آخر نمایش داده می‌شود و در صورت برنده شدن با همین شماره هماهنگی انجام می‌گیرد):`,
+            { reply_markup: { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'GUEST_MAIN' }]] } }
+        );
+    }
+
+    delete session.data.pendingLotteryCode;
+    delete session.data.pendingLotteryCampaignTitle;
+
+    return startInBotMarketingSurvey(
+        platform,
+        chatId,
+        userId || chatId,
+        codeRecord.permitNumber || 'قرعه‌کشی',
+        sendFn,
+        db,
+        rawMsg,
+        {
+            lotteryCode: codeRecord.code,
+            campaignTitle: campaign.title
+        }
+    );
+};
+
+const startInBotMarketingSurvey = async (platform, chatId, userId, permitNumber, sendFn, db, rawMsg = null, extraOpts = {}) => {
     const cleanPermit = String(permitNumber || 'عمومی').trim();
     const sub = ensureBotSubscriber(db, platform, userId || chatId, rawMsg);
+    const lotteryCode = extraOpts?.lotteryCode ? normalizeLotteryCodeInput(extraOpts.lotteryCode) : '';
+    const campaignTitle = extraOpts?.campaignTitle || '';
 
     const welcomeRes = awardLoyaltyPoints(db, {
         chatId: userId || chatId,
@@ -277,7 +351,7 @@ const startInBotMarketingSurvey = async (platform, chatId, userId, permitNumber,
         note: 'امتیاز خوش‌آمدگویی عضویت در بات'
     });
 
-    if (cleanPermit && cleanPermit !== 'عمومی') {
+    if (cleanPermit && cleanPermit !== 'عمومی' && cleanPermit !== 'قرعه‌کشی') {
         markSurveyInviteOpened(db, { permitNumber: cleanPermit, chatId: userId || chatId, platform });
     }
     saveDb(db);
@@ -286,18 +360,22 @@ const startInBotMarketingSurvey = async (platform, chatId, userId, permitNumber,
         String(p.permitNumber || '') === cleanPermit || String(p.id || '') === cleanPermit
     );
 
-    const recentProfile = hasRecentMarketingProfile(db, {
-        chatId: userId || chatId,
-        platform,
-        phone: sub?.mobile,
-        name: sub?.fullName || permit?.recipientName
-    });
+    const recentProfile = lotteryCode
+        ? null
+        : hasRecentMarketingProfile(db, {
+            chatId: userId || chatId,
+            platform,
+            phone: sub?.mobile,
+            name: sub?.fullName || permit?.recipientName
+        });
 
     if (!sessions[chatId]) sessions[chatId] = { state: 'IDLE', data: {} };
     const session = sessions[chatId];
     session.state = 'GUEST_SURVEY_ACTIVE';
     session.data.survey = {
         permitNumber: cleanPermit,
+        lotteryCode,
+        campaignTitle,
         customerName: sub?.fullName || permit?.recipientName || sub?.messengerName || 'مشتری محترم',
         customerPhone: sub?.mobile || '',
         accountCode: permit?.sayanTafsiliCode || permit?.sayanPersonCode || '',
@@ -306,16 +384,20 @@ const startInBotMarketingSurvey = async (platform, chatId, userId, permitNumber,
         topBuyingDriver: recentProfile?.topBuyingDriver || ''
     };
 
-    const permitLine = permit
+    const lotteryBanner = lotteryCode
+        ? `🎟️ *پیش‌شرط فعال‌سازی کد قرعه‌کشی \`${lotteryCode}\`*\n🏆 *جشنواره:* ${campaignTitle}\n⚠️ برای ثبت قطعی شانس قرعه‌کشی، تکمیل نظرسنجی کوتاه زیر الزامی است:\n\n`
+        : '';
+
+    const permitLine = !lotteryCode && permit
         ? `🚚 *حواله #${permit.permitNumber}* (${permit.company || 'لپان بافت'})\n📦 کالا: ${permit.goodsName || 'محصولات کارخانه'}\n\n`
-        : (cleanPermit !== 'عمومی' ? `🚚 *حواله #${cleanPermit}*\n\n` : '');
+        : (!lotteryCode && cleanPermit !== 'عمومی' && cleanPermit !== 'قرعه‌کشی' ? `🚚 *حواله #${cleanPermit}*\n\n` : '');
 
     const welcomeBonusLine = welcomeRes.awarded > 0
         ? `🎉 *+${welcomeRes.awarded} امتیاز خوش‌آمدگویی به حساب باشگاه شما اضافه شد!*\n`
         : '';
 
     const text =
-        `${welcomeBonusLine}${permitLine}` +
+        `${welcomeBonusLine}${lotteryBanner}${permitLine}` +
         `⭐ *نظرسنجی استاندارد تجربه خرید (۶۰ ثانیه — +${LOYALTY_POINTS.SURVEY_COMPLETE} امتیاز باشگاه)*\n\n` +
         `*سوال ۱ از ۶ — رضایت از کیفیت محصول و بسته‌بندی محموله؟*`;
 
@@ -341,24 +423,75 @@ const finalizeInBotMarketingSurvey = async (platform, chatId, userId, commentTex
     const session = sessions[chatId];
     const surveyData = session.data?.survey || {};
     const sub = ensureBotSubscriber(db, platform, userId || chatId);
-
-    const result = await recordMarketingSurveySubmission(
-        db,
-        {
-            ...surveyData,
-            customerName: surveyData.customerName || sub?.fullName || sub?.messengerName || 'مشتری محترم',
-            customerPhone: surveyData.customerPhone || sub?.mobile || '',
-            chatId: String(userId || chatId),
-            platform,
-            source: platform === 'telegram' ? 'telegram_bot' : 'bale_bot',
-            comment: commentText || ''
-        },
-        {
-            onAutoTicketCreated: async (ticket, feedback) => {
-                await notifyAutoRecoveryTicketAlert(db, ticket, feedback);
-            }
+    const callbacks = {
+        onAutoTicketCreated: async (ticket, feedback) => {
+            await notifyAutoRecoveryTicketAlert(db, ticket, feedback);
         }
-    );
+    };
+
+    const baseSurveyInput = {
+        ...surveyData,
+        customerName: surveyData.customerName || sub?.fullName || sub?.messengerName || 'مشتری محترم',
+        customerPhone: surveyData.customerPhone || sub?.mobile || '',
+        chatId: String(userId || chatId),
+        platform,
+        source: platform === 'telegram' ? 'telegram_bot' : 'bale_bot',
+        comment: commentText || ''
+    };
+
+    if (surveyData.lotteryCode) {
+        const redeemRes = await redeemLotteryCodeWithSurvey(db, {
+            code: surveyData.lotteryCode,
+            surveyInput: baseSurveyInput,
+            callbacks
+        });
+
+        session.state = 'IDLE';
+        delete session.data.survey;
+
+        if (!redeemRes.redeemed) {
+            return sendFn(
+                chatId,
+                `⚠️ ${redeemRes.reason || 'امکان ثبت این کد قرعه‌کشی وجود ندارد.'}`,
+                {
+                    reply_markup: {
+                        inline_keyboard: [
+                            [{ text: '🔄 وارد کردن کد دیگر', callback_data: 'GUEST_LOTTERY_ENTER' }],
+                            [{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]
+                        ]
+                    }
+                }
+            );
+        }
+
+        const loyalty = redeemRes.surveyResult.loyalty;
+        const recoveryNote = redeemRes.surveyResult.autoTicket
+            ? `\n\n🛡️ *پیگیری ویژه رضایت شما:* همکاران ارشد فروش بلافاصله با شماره تیکت *#${redeemRes.surveyResult.autoTicket.id}* موضوع را پیگیری و با شما تماس می‌گیرند.`
+            : '';
+
+        return sendFn(
+            chatId,
+            `🎉 *تبریک! کد قرعه‌کشی و نظرسنجی شما با موفقیت ثبت شد!*\n\n` +
+            `🎟️ *کد ثبت‌شده:* \`${redeemRes.codeRecord.code}\`\n` +
+            `🔢 *شماره شانس قرعه‌کشی شما:* *${redeemRes.ticketSerial}*\n` +
+            `🏆 *جشنواره:* ${redeemRes.campaign.title}\n` +
+            `📱 *شماره ثبت‌شده در قرعه‌کشی:* \`${redeemRes.maskedPhone}\`\n` +
+            `🎁 *امتیاز نظرسنجی:* +${loyalty.awarded || LOYALTY_POINTS.SURVEY_COMPLETE} امتیاز (مجموع: *${loyalty.totalPoints.toLocaleString('fa-IR')} امتیاز* — سطح *${loyalty.tier}*)${recoveryNote}\n\n` +
+            `در صورت برنده شدن در قرعه‌کشی زنده، پیام تبریک مستقیماً به همین ربات برای شما ارسال خواهد شد.`,
+            {
+                reply_markup: {
+                    inline_keyboard: [
+                        [{ text: '🎟️ ثبت یک کد قرعه‌کشی دیگر', callback_data: 'GUEST_LOTTERY_ENTER' }],
+                        [{ text: '🧾 دریافت فاکتور PDF', callback_data: 'GUEST_MY_INVOICES' }, { text: '💰 مانده حساب', callback_data: 'GUEST_BALANCE_REQUEST' }],
+                        [{ text: `🏆 باشگاه مشتریان (${loyalty.totalPoints} امتیاز)`, callback_data: 'GUEST_LOYALTY' }],
+                        [{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]
+                    ]
+                }
+            }
+        );
+    }
+
+    const result = await recordMarketingSurveySubmission(db, baseSurveyInput, callbacks);
 
     session.state = 'IDLE';
     delete session.data.survey;
@@ -373,6 +506,7 @@ const finalizeInBotMarketingSurvey = async (platform, chatId, userId, commentTex
         : '';
 
     const replyBtns = [
+        [{ text: '🎟️ ثبت کد قرعه‌کشی', callback_data: 'GUEST_LOTTERY_ENTER' }],
         [{ text: '🧾 دریافت فاکتور فروش من (PDF)', callback_data: 'GUEST_MY_INVOICES' }],
         [{ text: '💰 استعلام مانده حساب آنلاین', callback_data: 'GUEST_BALANCE_REQUEST' }],
         [{ text: `🏆 باشگاه مشتریان (${loyalty.totalPoints} امتیاز | سطح ${loyalty.tier})`, callback_data: 'GUEST_LOYALTY' }]
@@ -2231,6 +2365,11 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
                 }
             }
 
+            if (startPayload.startsWith('lot_')) {
+                const rawLotCode = startPayload.replace('lot_', '').trim();
+                return startLotteryEntryFlow(platform, chatId, senderId || chatId, rawLotCode, sendFn, db, rawMsg);
+            }
+
             if (startPayload.startsWith('survey_')) {
                 const permitNo = startPayload.replace('survey_', '').trim();
                 return startInBotMarketingSurvey(platform, chatId, senderId || chatId, permitNo, sendFn, db, rawMsg);
@@ -2262,6 +2401,7 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
                     reply_markup: {
                         inline_keyboard: [
                             [{ text: '✅ بله، تکمیل مشخصات (+۳۰ امتیاز)', callback_data: 'GUEST_START_REG' }],
+                            [{ text: '🎟️ ثبت کد قرعه‌کشی', callback_data: 'GUEST_LOTTERY_ENTER' }],
                             [{ text: 'خیر، ورود به منوی اصلی', callback_data: 'GUEST_MAIN' }]
                         ]
                     }
@@ -2271,6 +2411,7 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
 
         if (!user && !isGroup && session.state === 'IDLE') {
             const guestMenu = [
+                [{ text: '🎟️ ثبت کد قرعه‌کشی و نظرسنجی', callback_data: 'GUEST_LOTTERY_ENTER' }],
                 [{ text: '📦 لیست محصولات و قیمت', callback_data: 'GUEST_PRODUCTS' }],
                 [{ text: '🛒 ثبت سفارش خرید', callback_data: 'GUEST_ORDER' }],
                 [{ text: '💰 استعلام مانده حساب من', callback_data: 'GUEST_BALANCE_REQUEST' }, { text: '🧾 فاکتورهای فروش (PDF)', callback_data: 'GUEST_MY_INVOICES' }],
@@ -2345,6 +2486,57 @@ export const handleMessage = async (platform, chatId, text, sendFn, sendPhotoFn,
             return sendFn(chatId, "✅ با تشکر! اطلاعات شما ثبت شد.", {
                 reply_markup: { inline_keyboard: [[{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]] }
             });
+        }
+
+        // --- LOTTERY CODE & MANDATORY IDENTITY CAPTURE STATES ---
+        if (session.state === 'GUEST_WAIT_LOTTERY_CODE') {
+            const enteredCode = String(text || '').trim();
+            if (!enteredCode) {
+                return sendFn(chatId, '⚠️ لطفاً کد قرعه‌کشی چاپ‌شده روی کارت یا لیبل را وارد کنید:');
+            }
+            return startLotteryEntryFlow(platform, chatId, senderId || chatId, enteredCode, sendFn, db, rawMsg);
+        }
+
+        if (session.state === 'GUEST_LOTTERY_REG_NAME') {
+            const cleanName = String(text || '').trim();
+            if (cleanName.length < 2) {
+                return sendFn(chatId, '⚠️ لطفاً نام و نام خانوادگی (یا نام فروشگاه) معتبر خود را وارد کنید:');
+            }
+            const sub = ensureBotSubscriber(db, platform, senderId || chatId, rawMsg);
+            if (sub) {
+                sub.fullName = cleanName;
+                sub.lastSeenAt = new Date().toISOString();
+                saveDb(db);
+            }
+            const pendingCode = session.data?.pendingLotteryCode;
+            if (!pendingCode) {
+                session.state = 'IDLE';
+                return sendFn(chatId, '✅ نام شما ثبت شد.', { reply_markup: { inline_keyboard: [[{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]] } });
+            }
+            if (!cleanPhone10(sub?.mobile)) {
+                session.state = 'GUEST_LOTTERY_REG_MOBILE';
+                return sendFn(chatId, `سپاس *${cleanName}*!\n\n📱 اکنون لطفاً *شماره موبایل معتبر* خود را وارد کنید تا هنگام قرعه‌کشی با ۴ رقم آخر شماره شما احراز شود:`);
+            }
+            return startLotteryEntryFlow(platform, chatId, senderId || chatId, pendingCode, sendFn, db, rawMsg);
+        }
+
+        if (session.state === 'GUEST_LOTTERY_REG_MOBILE') {
+            const phone10 = cleanPhone10(text);
+            if (!phone10 || phone10.length !== 10 || !phone10.startsWith('9')) {
+                return sendFn(chatId, '⚠️ شماره موبایل معتبر نیست. لطفاً یک شماره همراه ۱۱ رقمی مانند `09123456789` ارسال کنید:');
+            }
+            const sub = ensureBotSubscriber(db, platform, senderId || chatId, rawMsg);
+            if (sub) {
+                sub.mobile = `0${phone10}`;
+                sub.lastSeenAt = new Date().toISOString();
+                saveDb(db);
+            }
+            const pendingCode = session.data?.pendingLotteryCode;
+            if (!pendingCode) {
+                session.state = 'IDLE';
+                return sendFn(chatId, '✅ شماره موبایل شما ثبت شد.', { reply_markup: { inline_keyboard: [[{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]] } });
+            }
+            return startLotteryEntryFlow(platform, chatId, senderId || chatId, pendingCode, sendFn, db, rawMsg);
         }
 
         if (session.state === 'GUEST_WAIT_CONTACT_MSG') {
@@ -5415,12 +5607,23 @@ export const handleCallback = async (platform, chatId, userId, data, sendFn, sen
                 reply_markup: { inline_keyboard: [[{ text: '🏆 بازگشت به باشگاه', callback_data: 'GUEST_LOYALTY' }], [{ text: '🏠 منوی اصلی', callback_data: 'GUEST_MAIN' }]] }
             });
         }
+        if (data === 'GUEST_LOTTERY_ENTER') {
+            session.state = 'GUEST_WAIT_LOTTERY_CODE';
+            return sendFn(
+                userId,
+                `🎟️ *ثبت کد قرعه‌کشی و شرکت در جشنواره*\n\nلطفاً کد قرعه‌کشی درج‌شده روی کارت یا برچسب کارتن را بنویسید و ارسال کنید (مثال: \`LPN-7K9M2X\`):`,
+                { reply_markup: { inline_keyboard: [[{ text: '🔙 بازگشت به منوی اصلی', callback_data: 'GUEST_MAIN' }]] } }
+            );
+        }
         if (data === 'GUEST_SURVEY_PICK') {
             return startInBotMarketingSurvey(platform, chatId, userId || chatId, 'عمومی', sendFn, db);
         }
         if (data === 'GUEST_MAIN') {
             session.state = 'IDLE';
+            delete session.data.pendingLotteryCode;
+            delete session.data.pendingLotteryCampaignTitle;
             const guestMenu = [
+                [{ text: '🎟️ ثبت کد قرعه‌کشی و نظرسنجی', callback_data: 'GUEST_LOTTERY_ENTER' }],
                 [{ text: '📦 لیست محصولات و قیمت', callback_data: 'GUEST_PRODUCTS' }],
                 [{ text: '🛒 ثبت سفارش خرید', callback_data: 'GUEST_ORDER' }],
                 [{ text: '💰 استعلام مانده حساب من', callback_data: 'GUEST_BALANCE_REQUEST' }, { text: '🧾 فاکتورهای فروش (PDF)', callback_data: 'GUEST_MY_INVOICES' }],

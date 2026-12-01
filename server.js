@@ -68,6 +68,7 @@ import * as coreBackupMgr from './backend/core-backup-manager.js';
 import * as compactCodec from './backend/compact-backup-codec.js';
 import * as activityLogger from './backend/activity-logger.js';
 import * as customerMarketing from './backend/customer-marketing-service.js';
+import * as lotteryService from './backend/lottery-service.js';
 
 const getDb = dbManager.getDb;
 const saveDb = dbManager.saveDb;
@@ -19436,6 +19437,283 @@ app.post('/api/crm/campaigns/send', async (req, res) => {
     }
 });
 
+// --- CRM LOTTERY CAMPAIGNS, SINGLE-USE QR CODES, INSTAGRAM DRAW STAGE & WINNER NOTIFICATIONS ---
+app.get('/api/crm/lottery/campaigns', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت برای مشاهده کمپین‌های قرعه‌کشی الزامی است.' });
+        }
+        lotteryService.ensureLotteryCollections(db);
+        const campaigns = (db.lotteryCampaigns || []).map(c => {
+            const codes = (db.lotteryCodes || []).filter(cd => cd.campaignId === c.id);
+            const draws = (db.lotteryDraws || []).filter(dr => dr.campaignId === c.id);
+            return {
+                ...c,
+                stats: {
+                    totalCodes: codes.length,
+                    unusedCount: codes.filter(cd => cd.status === 'unused').length,
+                    redeemedCount: codes.filter(cd => cd.status === 'redeemed').length,
+                    voidCount: codes.filter(cd => cd.status === 'void').length,
+                    winnersCount: draws.length
+                }
+            };
+        });
+        const botLinks = lotteryService.buildLotteryBotLinks(db.settings || {}, '');
+        return res.json({ success: true, campaigns, botLinks });
+    } catch (err) {
+        console.error('GET /api/crm/lottery/campaigns error:', err);
+        return res.status(500).json({ error: 'خطا در دریافت لیست کمپین‌های قرعه‌کشی' });
+    }
+});
+
+app.post('/api/crm/lottery/campaigns', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت برای ایجاد کمپین قرعه‌کشی الزامی است.' });
+        }
+        const campaign = lotteryService.createLotteryCampaign(db, req.body || {}, actor.fullName || actor.username);
+        saveDb(db);
+        return res.json({ success: true, campaign });
+    } catch (err) {
+        console.error('POST /api/crm/lottery/campaigns error:', err);
+        return res.status(400).json({ error: err?.message || 'خطا در ایجاد کمپین قرعه‌کشی' });
+    }
+});
+
+app.put('/api/crm/lottery/campaigns/:id', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+        }
+        lotteryService.ensureLotteryCollections(db);
+        const campaignId = String(req.params.id || '').trim();
+        const campaign = (db.lotteryCampaigns || []).find(c => c.id === campaignId);
+        if (!campaign) {
+            return res.status(404).json({ error: 'کمپین قرعه‌کشی یافت نشد.' });
+        }
+
+        const body = req.body || {};
+        if (typeof body.title === 'string' && body.title.trim()) {
+            campaign.title = body.title.trim();
+        }
+        if (typeof body.description === 'string') {
+            campaign.description = body.description.trim();
+        }
+        if (typeof body.drawDateShamsi === 'string') {
+            campaign.drawDateShamsi = body.drawDateShamsi.trim();
+        }
+        if (['telegram', 'bale', 'both'].includes(body.targetPlatform)) {
+            campaign.targetPlatform = body.targetPlatform;
+        }
+        if (['active', 'closed', 'drawn'].includes(body.status)) {
+            campaign.status = body.status;
+        }
+        if (Array.isArray(body.prizes)) {
+            const cleanedPrizes = body.prizes
+                .map((p, idx) => ({
+                    id: String(p?.id || `prz_${Date.now()}_${idx}`),
+                    rank: Number(p?.rank) || idx + 1,
+                    title: String(p?.title || '').trim(),
+                    winnerCount: Math.max(1, Math.min(100, Number(p?.winnerCount) || 1))
+                }))
+                .filter(p => p.title);
+            if (cleanedPrizes.length > 0) {
+                campaign.prizes = cleanedPrizes;
+            }
+        }
+        campaign.updatedAt = Date.now();
+        saveDb(db);
+        return res.json({ success: true, campaign });
+    } catch (err) {
+        console.error('PUT /api/crm/lottery/campaigns/:id error:', err);
+        return res.status(500).json({ error: 'خطا در بروزرسانی کمپین قرعه‌کشی' });
+    }
+});
+
+app.get('/api/crm/lottery/campaigns/:id/codes', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+        }
+        lotteryService.ensureLotteryCollections(db);
+        const campaignId = String(req.params.id || '').trim();
+        const campaign = (db.lotteryCampaigns || []).find(c => c.id === campaignId);
+        if (!campaign) {
+            return res.status(404).json({ error: 'کمپین قرعه‌کشی یافت نشد.' });
+        }
+
+        const settings = db.settings || {};
+        const codes = (db.lotteryCodes || [])
+            .filter(c => c.campaignId === campaignId)
+            .map(c => {
+                const links = lotteryService.buildLotteryBotLinks(settings, c.code);
+                const preferredUrl =
+                    campaign.targetPlatform === 'bale'
+                        ? (links.baleUrl || links.telegramUrl || '')
+                        : (links.telegramUrl || links.baleUrl || '');
+                return {
+                    ...c,
+                    maskedPhone: c.maskedPhone || (c.customerMobile ? lotteryService.maskPhoneLast4(c.customerMobile) : ''),
+                    telegramUrl: links.telegramUrl,
+                    baleUrl: links.baleUrl,
+                    telegramAddress: links.telegramAddress,
+                    baleAddress: links.baleAddress,
+                    primaryQrUrl: preferredUrl || links.primaryQrUrl
+                };
+            });
+
+        const botLinks = lotteryService.buildLotteryBotLinks(settings, '');
+        return res.json({
+            success: true,
+            campaign,
+            botLinks,
+            codes,
+            stats: {
+                totalCodes: codes.length,
+                unusedCount: codes.filter(c => c.status === 'unused').length,
+                redeemedCount: codes.filter(c => c.status === 'redeemed').length,
+                voidCount: codes.filter(c => c.status === 'void').length
+            }
+        });
+    } catch (err) {
+        console.error('GET /api/crm/lottery/campaigns/:id/codes error:', err);
+        return res.status(500).json({ error: 'خطا در دریافت کدهای قرعه‌کشی' });
+    }
+});
+
+app.post('/api/crm/lottery/campaigns/:id/codes', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت برای تولید کد قرعه‌کشی الزامی است.' });
+        }
+        const campaignId = String(req.params.id || '').trim();
+        const { count = 20, permitNumber = '', batchNote = '' } = req.body || {};
+        const { campaign, created } = lotteryService.generateSingleUseCodes(db, {
+            campaignId,
+            count,
+            permitNumber,
+            batchNote
+        });
+        saveDb(db);
+        const settings = db.settings || {};
+        const enrichedCreated = created.map(c => {
+            const links = lotteryService.buildLotteryBotLinks(settings, c.code);
+            return {
+                ...c,
+                telegramUrl: links.telegramUrl,
+                baleUrl: links.baleUrl,
+                primaryQrUrl: (campaign.targetPlatform === 'bale' ? links.baleUrl : links.telegramUrl) || links.primaryQrUrl
+            };
+        });
+        return res.json({ success: true, campaign, created: enrichedCreated, count: enrichedCreated.length });
+    } catch (err) {
+        console.error('POST /api/crm/lottery/campaigns/:id/codes error:', err);
+        return res.status(400).json({ error: err?.message || 'خطا در تولید کدهای قرعه‌کشی' });
+    }
+});
+
+app.put('/api/crm/lottery/codes/:codeId/void', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت الزامی است.' });
+        }
+        lotteryService.ensureLotteryCollections(db);
+        const codeId = String(req.params.codeId || '').trim();
+        const codeRec = (db.lotteryCodes || []).find(c => c.id === codeId);
+        if (!codeRec) {
+            return res.status(404).json({ error: 'کد قرعه‌کشی یافت نشد.' });
+        }
+        if (codeRec.status === 'redeemed') {
+            return res.status(400).json({ error: 'کدی که قبلاً توسط مشتری ثبت شده قابل ابطال نیست.' });
+        }
+        codeRec.status = 'void';
+        saveDb(db);
+        return res.json({ success: true, code: codeRec });
+    } catch (err) {
+        console.error('PUT /api/crm/lottery/codes/:codeId/void error:', err);
+        return res.status(500).json({ error: 'خطا در ابطال کد قرعه‌کشی' });
+    }
+});
+
+app.get('/api/crm/lottery/stage/:campaignId', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت برای باز کردن صحنه قرعه‌کشی الزامی است.' });
+        }
+        const campaignId = String(req.params.campaignId || '').trim();
+        const snapshot = lotteryService.buildStageSnapshot(db, campaignId);
+        if (!snapshot) {
+            return res.status(404).json({ error: 'کمپین قرعه‌کشی یافت نشد.' });
+        }
+        return res.json({ success: true, ...snapshot });
+    } catch (err) {
+        console.error('GET /api/crm/lottery/stage/:campaignId error:', err);
+        return res.status(500).json({ error: 'خطا در دریافت اطلاعات صحنه قرعه‌کشی' });
+    }
+});
+
+app.post('/api/crm/lottery/draw', (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت برای اجرای قرعه‌کشی الزامی است.' });
+        }
+        const { campaignId, prizeId } = req.body || {};
+        if (!campaignId) {
+            return res.status(400).json({ error: 'شناسه کمپین قرعه‌کشی الزامی است.' });
+        }
+        const result = lotteryService.executeCryptographicDraw(db, {
+            campaignId: String(campaignId).trim(),
+            prizeId: prizeId ? String(prizeId).trim() : '',
+            actorName: actor.fullName || actor.username
+        });
+        return res.json({ success: true, ...result });
+    } catch (err) {
+        console.error('POST /api/crm/lottery/draw error:', err);
+        return res.status(400).json({ error: err?.message || 'خطا در اجرای قرعه‌کشی' });
+    }
+});
+
+app.post('/api/crm/lottery/draws/:drawId/notify', async (req, res) => {
+    try {
+        const db = getDb();
+        const actor = activityLogger.resolveActorFromRequest(db, req);
+        if (!actor?.verified) {
+            return res.status(401).json({ error: 'احراز هویت برای ارسال پیام تبریک الزامی است.' });
+        }
+        const drawId = String(req.params.drawId || '').trim();
+        const draw = await lotteryService.sendWinnerCongratulationMessage(db, drawId, req.body?.message || '');
+        return res.json({
+            success: true,
+            draw: {
+                ...draw,
+                hasBotChat: Boolean(draw.chatId)
+            }
+        });
+    } catch (err) {
+        console.error('POST /api/crm/lottery/draws/:drawId/notify error:', err);
+        return res.status(400).json({ error: err?.message || 'خطا در ارسال پیام تبریک به برنده' });
+    }
+});
+
 // --- CCTI PERSONNEL ACCOUNTS & ARCHIVES PERMANENT SERVER STORAGE ---
 app.get('/api/ccti/data', (req, res) => {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
@@ -19619,12 +19897,13 @@ const startApplicationServer = async () => {
     } catch (coreInitErr) {
         console.error('[Startup] Smart Core PostgreSQL bootstrap warning:', coreInitErr?.message || coreInitErr);
     }
-    try {
-        if (erpPg.isPostgresConfigured()) {
-            await erpPg.ensureErpPostgresSchemaReady();
-        }
-    } catch (erpInitErr) {
-        console.error('[Startup] ERP PostgreSQL bootstrap warning:', erpInitErr?.message || erpInitErr);
+
+    // Warm up ERP PostgreSQL schema asynchronously without delaying HTTP port bind;
+    // all ERP PG queries already await ensureErpPostgresSchemaReady() internally.
+    if (erpPg.isPostgresConfigured()) {
+        erpPg.ensureErpPostgresSchemaReady().catch((erpInitErr) => {
+            console.error('[Startup] ERP PostgreSQL bootstrap warning:', erpInitErr?.message || erpInitErr);
+        });
     }
 
     const server = app.listen(PORT, '0.0.0.0', () => {
@@ -19722,18 +20001,23 @@ const startApplicationServer = async () => {
 
     const gracefulShutdown = async (signal) => {
         console.log(`\n[Shutdown] Received ${signal}. Flushing pending PostgreSQL writes...`);
+        const forceExitTimer = setTimeout(() => process.exit(0), 2000);
+        forceExitTimer.unref();
         try {
-            await dbManager.flushPendingSaves();
-            await corePg.closeCorePgPools();
+            server.close(() => {});
+        } catch {}
+        try {
+            await Promise.race([
+                (async () => {
+                    await dbManager.flushPendingSaves();
+                    await corePg.closeCorePgPools();
+                })(),
+                new Promise(resolve => setTimeout(resolve, 1500))
+            ]);
         } catch (err) {
             console.error('[Shutdown] Flush warning:', err?.message || err);
         }
-        try {
-            server.close(() => process.exit(0));
-            setTimeout(() => process.exit(0), 2000).unref();
-        } catch {
-            process.exit(0);
-        }
+        process.exit(0);
     };
 
     process.once('SIGINT', () => gracefulShutdown('SIGINT'));
