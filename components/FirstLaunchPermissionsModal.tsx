@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { BellRing, ShieldCheck, Cpu, FolderCheck, CheckCircle2, Sparkles } from 'lucide-react';
+import { BellRing, ShieldCheck, Cpu, FolderCheck, CheckCircle2, Sparkles, Mic } from 'lucide-react';
 import { Capacitor } from '@capacitor/core';
 import { Preferences } from '@capacitor/preferences';
 import { LocalNotifications } from '@capacitor/local-notifications';
@@ -16,6 +16,10 @@ import {
   requestNotificationPermission,
   setNotificationPreference
 } from '../services/notificationService';
+import {
+  queryMicrophonePermissionState,
+  requestAndAcquireMicrophoneStream
+} from '../utils/microphonePermission';
 
 const PERMISSION_ONBOARDED_KEY = 'dlkam_first_install_permissions_v2';
 
@@ -32,10 +36,12 @@ export const FirstLaunchPermissionsModal: React.FC<FirstLaunchPermissionsModalPr
     notifications: 'pending' | 'granted';
     background: 'pending' | 'granted';
     storage: 'pending' | 'granted';
+    microphone: 'pending' | 'granted';
   }>({
     notifications: 'pending',
     background: 'pending',
-    storage: 'pending'
+    storage: 'pending',
+    microphone: 'pending'
   });
 
   const isAndroid = isCapacitorAndroid();
@@ -108,13 +114,25 @@ export const FirstLaunchPermissionsModal: React.FC<FirstLaunchPermissionsModalPr
           osNotifGranted = Notification.permission === 'granted';
         }
 
+        // Check microphone permission state cleanly (without prompting on mount)
+        let micGranted = false;
+        try {
+          if (isAndroid && win.DlkamAndroid && typeof win.DlkamAndroid.hasMicrophonePermission === 'function') {
+            micGranted = Boolean(win.DlkamAndroid.hasMicrophonePermission());
+          } else {
+            const micState = await queryMicrophonePermissionState();
+            micGranted = micState === 'granted';
+          }
+        } catch (_) {}
+
         // Show on first install of Android, Windows Tauri, Windows Electron, or if permission is still ungranted on first run
         if (!alreadyOnboarded && (isNativeOrDesktop || ('Notification' in window && Notification.permission === 'default'))) {
           if (isMounted) {
             setStepStatus({
               notifications: osNotifGranted ? 'granted' : 'pending',
               background: osNotifGranted ? 'granted' : 'pending',
-              storage: 'granted'
+              storage: 'granted',
+              microphone: micGranted ? 'granted' : 'pending'
             });
             setIsOpen(true);
           }
@@ -205,10 +223,18 @@ export const FirstLaunchPermissionsModal: React.FC<FirstLaunchPermissionsModalPr
         await requestNotificationPermission();
       } catch (_) {}
 
+      // 5. Request microphone permission so voice recording in chat works immediately
+      let micActivated = false;
+      try {
+        await requestAndAcquireMicrophoneStream({ requestOnly: true });
+        micActivated = true;
+      } catch (_) {}
+
       setStepStatus({
         notifications: 'granted',
         background: 'granted',
-        storage: 'granted'
+        storage: 'granted',
+        microphone: micActivated ? 'granted' : 'pending'
       });
 
       // 5. Persist onboarding completion across localStorage & Native Preferences
@@ -341,6 +367,25 @@ export const FirstLaunchPermissionsModal: React.FC<FirstLaunchPermissionsModalPr
                 </div>
                 <p className="text-[10px] sm:text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 leading-snug">
                   دسترسی به پوشه اختصاصی برنامه جهت باز کردن پیوست‌ها و نصب آسان نسخه‌های جدید
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-start gap-2 sm:gap-3 p-2 sm:p-3 rounded-xl sm:rounded-2xl bg-rose-50/50 dark:bg-rose-950/25 border border-rose-100 dark:border-rose-900/40">
+              <div className="p-1.5 sm:p-2 rounded-lg sm:rounded-xl bg-rose-600 text-white shrink-0 mt-0.5">
+                <Mic size={14} />
+              </div>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="text-xs sm:text-sm font-extrabold text-zinc-900 dark:text-zinc-100">
+                    میکروفون و ارسال پیام صوتی (ویس)
+                  </h4>
+                  {stepStatus.microphone === 'granted' && (
+                    <CheckCircle2 size={14} className="text-emerald-600 shrink-0" />
+                  )}
+                </div>
+                <p className="text-[10px] sm:text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 leading-snug">
+                  امکان ضبط و ارسال مستقیم پیام‌های صوتی در گفتگوی سازمانی و دستیار صوتی
                 </p>
               </div>
             </div>

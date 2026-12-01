@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
 import android.webkit.JavascriptInterface;
@@ -52,6 +53,8 @@ import androidx.work.WorkManager;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -62,6 +65,8 @@ public class MainActivity extends BridgeActivity {
     private static final String APP_FILES_FOLDER = "DlkamFiles";
     private static final int REQ_POST_NOTIFICATIONS = 1091;
     private static final int REQ_CAMERA_PERMISSION = 1092;
+    private static final int REQ_AUDIO_PERMISSION = 1093;
+    private static final int REQ_MEDIA_PERMISSION = 1094;
     private ScheduledExecutorService nativePollExecutor;
     private volatile String pendingNotificationTargetUrl = null;
     private PermissionRequest pendingWebViewPermissionRequest = null;
@@ -297,27 +302,40 @@ public class MainActivity extends BridgeActivity {
                         try {
                             String[] resources = request.getResources();
                             boolean needsCamera = false;
+                            boolean needsAudio = false;
                             if (resources != null) {
                                 for (String res : resources) {
                                     if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
                                         needsCamera = true;
-                                        break;
+                                    } else if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(res)) {
+                                        needsAudio = true;
                                     }
                                 }
                             }
-                            if (needsCamera) {
-                                if (ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
-                                        == PackageManager.PERMISSION_GRANTED) {
+                            if (needsCamera || needsAudio) {
+                                List<String> missingPermissions = new ArrayList<>();
+                                if (needsCamera && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.CAMERA)
+                                        != PackageManager.PERMISSION_GRANTED) {
+                                    missingPermissions.add(Manifest.permission.CAMERA);
+                                }
+                                if (needsAudio && ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO)
+                                        != PackageManager.PERMISSION_GRANTED) {
+                                    missingPermissions.add(Manifest.permission.RECORD_AUDIO);
+                                }
+                                if (missingPermissions.isEmpty()) {
                                     request.grant(resources);
                                 } else {
                                     if (pendingWebViewPermissionRequest != null) {
                                         try { pendingWebViewPermissionRequest.deny(); } catch (Exception ignored) {}
                                     }
                                     pendingWebViewPermissionRequest = request;
+                                    int reqCode = (needsCamera && needsAudio)
+                                            ? REQ_MEDIA_PERMISSION
+                                            : (needsAudio ? REQ_AUDIO_PERMISSION : REQ_CAMERA_PERMISSION);
                                     ActivityCompat.requestPermissions(
                                             MainActivity.this,
-                                            new String[]{Manifest.permission.CAMERA},
-                                            REQ_CAMERA_PERMISSION
+                                            missingPermissions.toArray(new String[0]),
+                                            reqCode
                                     );
                                 }
                             } else {
@@ -338,13 +356,24 @@ public class MainActivity extends BridgeActivity {
     @Override
     public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_CAMERA_PERMISSION) {
-            boolean granted = grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+        if (requestCode == REQ_CAMERA_PERMISSION || requestCode == REQ_AUDIO_PERMISSION || requestCode == REQ_MEDIA_PERMISSION) {
+            boolean allGranted = grantResults.length > 0;
+            boolean cameraGranted = requestCode == REQ_CAMERA_PERMISSION && allGranted && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            boolean audioGranted = requestCode == REQ_AUDIO_PERMISSION && allGranted && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            for (int i = 0; i < permissions.length && i < grantResults.length; i++) {
+                boolean g = grantResults[i] == PackageManager.PERMISSION_GRANTED;
+                if (!g) allGranted = false;
+                if (Manifest.permission.CAMERA.equals(permissions[i])) {
+                    cameraGranted = g;
+                } else if (Manifest.permission.RECORD_AUDIO.equals(permissions[i])) {
+                    audioGranted = g;
+                }
+            }
             final PermissionRequest pending = pendingWebViewPermissionRequest;
             pendingWebViewPermissionRequest = null;
             if (pending != null) {
                 try {
-                    if (granted) {
+                    if (allGranted) {
                         pending.grant(pending.getResources());
                     } else {
                         pending.deny();
@@ -356,10 +385,20 @@ public class MainActivity extends BridgeActivity {
             try {
                 if (this.getBridge() != null && this.getBridge().getWebView() != null) {
                     final WebView wv = this.getBridge().getWebView();
-                    wv.post(() -> wv.evaluateJavascript(
-                            "window.dispatchEvent(new CustomEvent('dlkam-camera-permission',{detail:{granted:" + (granted ? "true" : "false") + "}}));",
-                            null
-                    ));
+                    if (requestCode == REQ_CAMERA_PERMISSION || requestCode == REQ_MEDIA_PERMISSION) {
+                        final boolean camOk = cameraGranted;
+                        wv.post(() -> wv.evaluateJavascript(
+                                "window.dispatchEvent(new CustomEvent('dlkam-camera-permission',{detail:{granted:" + (camOk ? "true" : "false") + "}}));",
+                                null
+                        ));
+                    }
+                    if (requestCode == REQ_AUDIO_PERMISSION || requestCode == REQ_MEDIA_PERMISSION) {
+                        final boolean micOk = audioGranted;
+                        wv.post(() -> wv.evaluateJavascript(
+                                "window.dispatchEvent(new CustomEvent('dlkam-microphone-permission',{detail:{granted:" + (micOk ? "true" : "false") + "}}));",
+                                null
+                        ));
+                    }
                 }
             } catch (Exception ignored) {}
         }
@@ -1463,6 +1502,60 @@ public class MainActivity extends BridgeActivity {
                 return false;
             } catch (Exception e) {
                 Log.w(TAG, "requestCameraPermission error", e);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean hasMicrophonePermission() {
+            try {
+                return ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean requestMicrophonePermission() {
+            try {
+                if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO)
+                        == PackageManager.PERMISSION_GRANTED) {
+                    return true;
+                }
+                if (context instanceof android.app.Activity) {
+                    android.app.Activity act = (android.app.Activity) context;
+                    act.runOnUiThread(() -> ActivityCompat.requestPermissions(
+                            act,
+                            new String[]{Manifest.permission.RECORD_AUDIO},
+                            REQ_AUDIO_PERMISSION
+                    ));
+                }
+                return false;
+            } catch (Exception e) {
+                Log.w(TAG, "requestMicrophonePermission error", e);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openAppSettings() {
+            try {
+                Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                intent.setData(Uri.fromParts("package", context.getPackageName(), null));
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                context.startActivity(intent);
+                android.os.Handler mainHandler = new android.os.Handler(android.os.Looper.getMainLooper());
+                mainHandler.post(() -> {
+                    android.widget.Toast.makeText(
+                            context,
+                            "در بخش مجوزها (Permissions)، دسترسی میکروفون (Microphone) را فعال کنید.",
+                            android.widget.Toast.LENGTH_LONG
+                    ).show();
+                });
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "openAppSettings error", e);
                 return false;
             }
         }

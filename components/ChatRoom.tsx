@@ -24,6 +24,14 @@ import { playTaskAlarmSound } from '../services/soundService';
 import { downloadAndOpenFile, checkFileExists, saveImageToGallery, isFileMarkedSavedSync } from '../services/fileService';
 import { resolveImageUrl, apiCall, getServerTime } from '../services/apiService';
 import { isTauriDesktop, hasPhoneGallery } from '../utils/platformDetection';
+import toast from 'react-hot-toast';
+import {
+    MicrophonePermissionDetails,
+    MicrophonePermissionError,
+    openNativeMicrophoneSettings,
+    requestAndAcquireMicrophoneStream,
+    stopMediaStreamTracks
+} from '../utils/microphonePermission';
 
 interface ChatRoomProps { 
     currentUser: User | null; 
@@ -692,11 +700,15 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
     const [isUploading, setIsUploading] = useState(false);
     const [isRecording, setIsRecording] = useState(false);
     const [recordingTime, setRecordingTime] = useState(0);
+    const [micPermissionModal, setMicPermissionModal] = useState<MicrophonePermissionDetails | null>(null);
+    const [isRetryingMicPerm, setIsRetryingMicPerm] = useState(false);
     const mediaRecorderRef = useRef<MediaRecorder | null>(null);
     const audioChunksRef = useRef<Blob[]>([]);
     const recordingTimerRef = useRef<any>(null);
     const recordedMimeTypeRef = useRef<string>('');
     const recordingStartTimeRef = useRef<number>(0);
+    const micButtonPressedRef = useRef<boolean>(false);
+    const isRequestingMicRef = useRef<boolean>(false);
 
     const handleCopyMessage = (msg: ChatMessage) => {
         const textToCopy = msg.message || (msg.attachment ? msg.attachment.fileName : 'فایل');
@@ -2121,15 +2133,44 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
     };
 
     const startRecording = async () => {
-        if (isRecording) return; 
+        if (isRecording || isRequestingMicRef.current) return;
+        isRequestingMicRef.current = true;
+        let stream: MediaStream | null = null;
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            
+            const acquired = await requestAndAcquireMicrophoneStream();
+            stream = acquired.stream;
+            if (!stream) {
+                isRequestingMicRef.current = false;
+                return;
+            }
+
+            // If a native OS / browser permission popup appeared and the user lifted their finger to tap "Allow",
+            // or if this was a very brief tap that already released before stream opened, cleanly save permission & abort ghost recording.
+            if (!micButtonPressedRef.current) {
+                stopMediaStreamTracks(stream);
+                isRequestingMicRef.current = false;
+                if (acquired.prompted) {
+                    setMicPermissionModal(null);
+                    toast.success('دسترسی میکروفون فعال شد ✓ اکنون دکمه میکروفون را نگه دارید و صحبت کنید.', { duration: 4000 });
+                } else {
+                    toast('برای ضبط پیام صوتی، دکمه میکروفون را نگه دارید.', { duration: 2500 });
+                }
+                return;
+            }
+
+            if (typeof MediaRecorder === 'undefined') {
+                stopMediaStreamTracks(stream);
+                isRequestingMicRef.current = false;
+                toast.error('مرورگر این دستگاه از ضبط پیام صوتی پشتیبانی نمی‌کند.');
+                return;
+            }
+
             const mimeType = getBestMimeType();
             const options = mimeType ? { mimeType } : undefined;
             recordedMimeTypeRef.current = mimeType || '';
 
-            const mediaRecorder = new MediaRecorder(stream, options);
+            const capturedStream = stream;
+            const mediaRecorder = new MediaRecorder(capturedStream, options);
             mediaRecorderRef.current = mediaRecorder;
             audioChunksRef.current = [];
 
@@ -2140,8 +2181,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             };
             
             mediaRecorder.onstop = async () => {
-                const tracks = stream.getTracks();
-                tracks.forEach(track => track.stop());
+                stopMediaStreamTracks(capturedStream);
 
                 const durationSec = Math.round((Date.now() - recordingStartTimeRef.current) / 1000);
 
@@ -2164,6 +2204,11 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                 setIsUploading(true);
                 const reader = new FileReader();
                 reader.readAsDataURL(audioBlob);
+                reader.onerror = () => {
+                    setIsUploading(false);
+                    setIsRecording(false);
+                    toast.error('خطا در خواندن فایل صوتی ضبط‌شده');
+                };
                 reader.onloadend = async () => {
                     const base64 = (reader.result || '') as string;
                     
@@ -2218,7 +2263,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                         setMessages(prev => prev.map(m => m.id === tempId ? realMsg : m));
                         onRefresh();
                     } catch (e: any) { 
-                        alert('خطا در ارسال ویس'); 
+                        toast.error('خطا در ارسال ویس'); 
                         setMessages(prev => prev.filter(m => m.id !== tempId));
                     }
                 };
@@ -2232,16 +2277,66 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
             setRecordingTime(0);
             if(recordingTimerRef.current) clearInterval(recordingTimerRef.current);
             recordingTimerRef.current = setInterval(() => setRecordingTime(prev => prev + 1), 1000);
-        } catch (err: any) { alert("دسترسی به میکروفون امکان‌پذیر نیست."); }
+        } catch (err: any) {
+            stopMediaStreamTracks(stream);
+            micButtonPressedRef.current = false;
+            if (err instanceof MicrophonePermissionError) {
+                setMicPermissionModal(err.details);
+            } else {
+                setMicPermissionModal({
+                    code: 'PERMISSION_DENIED',
+                    runtime: 'web',
+                    title: 'نیاز به دسترسی میکروفون',
+                    message: err?.message || 'دسترسی به میکروفون امکان‌پذیر نیست. لطفاً مجوز میکروفون را فعال کنید.',
+                    steps: ['مجوز میکروفون را در تنظیمات برنامه یا مرورگر تایید کرده و دوباره تلاش کنید.'],
+                    canOpenSettings: false
+                });
+            }
+        } finally {
+            isRequestingMicRef.current = false;
+        }
     };
 
     const stopRecording = () => {
+        micButtonPressedRef.current = false;
         if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
             mediaRecorderRef.current.stop();
             if(recordingTimerRef.current) {
                 clearInterval(recordingTimerRef.current);
                 recordingTimerRef.current = null;
             }
+        }
+    };
+
+    const handleVoicePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        micButtonPressedRef.current = true;
+        const onWindowRelease = () => {
+            window.removeEventListener('pointerup', onWindowRelease);
+            window.removeEventListener('pointercancel', onWindowRelease);
+            stopRecording();
+        };
+        window.addEventListener('pointerup', onWindowRelease);
+        window.addEventListener('pointercancel', onWindowRelease);
+        startRecording();
+    };
+
+    const handleRetryMicPermission = async () => {
+        if (isRetryingMicPerm) return;
+        setIsRetryingMicPerm(true);
+        try {
+            await requestAndAcquireMicrophoneStream({ requestOnly: true });
+            setMicPermissionModal(null);
+            toast.success('دسترسی میکروفون فعال شد ✓ اکنون دکمه میکروفون را نگه دارید و صحبت کنید.', { duration: 4000 });
+        } catch (err: any) {
+            if (err instanceof MicrophonePermissionError) {
+                setMicPermissionModal(err.details);
+                toast.error('هنوز دسترسی میکروفون فعال نشده است.');
+            } else {
+                toast.error('دسترسی به میکروفون برقرار نشد.');
+            }
+        } finally {
+            setIsRetryingMicPerm(false);
         }
     };
 
@@ -4021,11 +4116,12 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                         </button>
                                     ) : (
                                         <button 
-                                            onMouseDown={startRecording}
-                                            onMouseUp={stopRecording}
-                                            onTouchStart={startRecording}
-                                            onTouchEnd={stopRecording}
-                                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full shadow-xs transition-all active:scale-95 shrink-0 flex items-center justify-center cursor-pointer ${
+                                            type="button"
+                                            onPointerDown={handleVoicePointerDown}
+                                            onPointerUp={stopRecording}
+                                            onPointerCancel={stopRecording}
+                                            onContextMenu={(e) => e.preventDefault()}
+                                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full shadow-xs transition-all active:scale-95 shrink-0 flex items-center justify-center cursor-pointer select-none touch-none ${
                                                 isRecording 
                                                     ? 'bg-rose-500 text-white scale-105 shadow-rose-500/40 animate-pulse' 
                                                     : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-blue-600 hover:text-white dark:hover:bg-blue-600'
@@ -4933,6 +5029,84 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                 }}
                 onSend={handleSendFromAttachmentModal}
             />
+
+            {/* Microphone Permission Prompt / Recovery Modal (Android, Windows Electron/Tauri & Web) */}
+            {micPermissionModal && (
+                <div
+                    className="fixed inset-0 z-[10050] flex items-center justify-center bg-black/60 backdrop-blur-xs p-3 sm:p-4 animate-fade-in"
+                    dir="rtl"
+                    role="dialog"
+                    aria-modal="true"
+                >
+                    <div className="w-full max-w-md rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden">
+                        <div className="flex items-center justify-between gap-3 px-4 py-3.5 border-b border-zinc-100 dark:border-zinc-800 bg-rose-50/70 dark:bg-rose-950/25">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                                <div className="w-9 h-9 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 shadow-sm">
+                                    <Mic size={18} />
+                                </div>
+                                <h3 className="text-sm font-black text-zinc-900 dark:text-zinc-100 truncate">
+                                    {micPermissionModal.title}
+                                </h3>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setMicPermissionModal(null)}
+                                className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+
+                        <div className="p-4 space-y-3">
+                            <p className="text-xs sm:text-sm text-zinc-700 dark:text-zinc-300 leading-relaxed font-medium">
+                                {micPermissionModal.message}
+                            </p>
+
+                            {micPermissionModal.steps.length > 0 && (
+                                <div className="rounded-xl bg-zinc-50 dark:bg-zinc-800/60 border border-zinc-200/70 dark:border-zinc-700/60 p-3 space-y-1.5">
+                                    <div className="text-[11px] font-extrabold text-zinc-500 dark:text-zinc-400">
+                                        راهنمای فعال‌سازی سریع:
+                                    </div>
+                                    <ul className="space-y-1 text-xs text-zinc-700 dark:text-zinc-300 list-disc pr-4 leading-relaxed">
+                                        {micPermissionModal.steps.map((step, idx) => (
+                                            <li key={idx}>{step}</li>
+                                        ))}
+                                    </ul>
+                                </div>
+                            )}
+
+                            <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                                <button
+                                    type="button"
+                                    onClick={handleRetryMicPermission}
+                                    disabled={isRetryingMicPerm}
+                                    className="flex-1 py-2.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-sm transition-all cursor-pointer disabled:opacity-60"
+                                >
+                                    {isRetryingMicPerm ? <Loader2 size={14} className="animate-spin" /> : <Mic size={14} />}
+                                    <span>بررسی و فعال‌سازی میکروفون</span>
+                                </button>
+
+                                {micPermissionModal.canOpenSettings && (
+                                    <button
+                                        type="button"
+                                        onClick={async () => {
+                                            await openNativeMicrophoneSettings();
+                                        }}
+                                        className="flex-1 py-2.5 px-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-sm transition-all cursor-pointer"
+                                    >
+                                        <Shield size={14} />
+                                        <span>
+                                            {micPermissionModal.runtime === 'android'
+                                                ? 'باز کردن تنظیمات برنامه'
+                                                : 'باز کردن تنظیمات ویندوز'}
+                                        </span>
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     </div>
     );

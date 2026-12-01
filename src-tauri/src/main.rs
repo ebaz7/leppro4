@@ -204,6 +204,45 @@ fn clear_tauri_attention(handle: tauri::AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn open_microphone_settings() -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if std::process::Command::new("explorer")
+            .arg("ms-settings:privacy-microphone")
+            .spawn()
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        if std::process::Command::new("cmd")
+            .args(["/C", "start", "", "ms-settings:privacy-microphone"])
+            .spawn()
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")
+            .spawn()
+            .is_ok()
+        {
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
 fn show_native_notification(
     handle: tauri::AppHandle,
     title: String,
@@ -936,7 +975,8 @@ fn main() {
             type_barcode_to_active_window,
             focus_main_window,
             clear_tauri_attention,
-            show_native_notification
+            show_native_notification,
+            open_microphone_settings
         ])
         .run(tauri::generate_context!())
         .expect("error_running_tauri");

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, Tray, Menu, Notification, nativeImage, powerSaveBlocker, session, clipboard, net } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, Tray, Menu, Notification, nativeImage, powerSaveBlocker, session, clipboard, net, systemPreferences } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -1059,10 +1059,64 @@ ipcMain.handle('request-native-permissions', () => {
   try {
     return {
       granted: true,
-      notificationsSupported: Notification.isSupported()
+      notificationsSupported: Notification.isSupported(),
+      microphoneStatus: typeof systemPreferences?.getMediaAccessStatus === 'function'
+        ? systemPreferences.getMediaAccessStatus('microphone')
+        : 'granted'
     };
   } catch {
-    return { granted: true, notificationsSupported: true };
+    return { granted: true, notificationsSupported: true, microphoneStatus: 'unknown' };
+  }
+});
+
+// 8b. Microphone permission inspection, prompt & Windows OS settings shortcut
+ipcMain.handle('check-microphone-permission', () => {
+  try {
+    const status = typeof systemPreferences?.getMediaAccessStatus === 'function'
+      ? systemPreferences.getMediaAccessStatus('microphone')
+      : 'unknown';
+    return {
+      status,
+      platform: process.platform,
+      canOpenSettings: process.platform === 'win32' || process.platform === 'darwin'
+    };
+  } catch {
+    return { status: 'unknown', platform: process.platform, canOpenSettings: process.platform === 'win32' };
+  }
+});
+
+ipcMain.handle('request-microphone-permission', async () => {
+  try {
+    if (process.platform === 'darwin' && typeof systemPreferences?.askForMediaAccess === 'function') {
+      const granted = await systemPreferences.askForMediaAccess('microphone');
+      return { granted: Boolean(granted), status: granted ? 'granted' : 'denied' };
+    }
+    const status = typeof systemPreferences?.getMediaAccessStatus === 'function'
+      ? systemPreferences.getMediaAccessStatus('microphone')
+      : 'granted';
+    return {
+      granted: status !== 'denied' && status !== 'restricted',
+      status
+    };
+  } catch {
+    return { granted: true, status: 'unknown' };
+  }
+});
+
+ipcMain.handle('open-microphone-settings', async () => {
+  try {
+    if (process.platform === 'win32') {
+      await shell.openExternal('ms-settings:privacy-microphone');
+      return true;
+    }
+    if (process.platform === 'darwin') {
+      await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone');
+      return true;
+    }
+    return false;
+  } catch (err) {
+    console.warn('[Electron] open-microphone-settings failed:', err?.message || err);
+    return false;
   }
 });
 
@@ -1568,10 +1622,13 @@ ipcMain.handle('print-html-document', async (_event, payload = {}) => {
 app.whenReady().then(() => {
   try {
     if (session && session.defaultSession) {
-      session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+      session.defaultSession.setPermissionRequestHandler((_webContents, _permission, callback) => {
         callback(true);
       });
       session.defaultSession.setPermissionCheckHandler(() => true);
+      if (typeof session.defaultSession.setDevicePermissionHandler === 'function') {
+        session.defaultSession.setDevicePermissionHandler(() => true);
+      }
 
       // Automatically save ALL Chromium downloads (<a download>, file-saver saveAs(), blob:, downloadURL)
       // directly into Downloads\Dlkam (or Downloads root for installers) without blocking prompts.

@@ -23,6 +23,12 @@ import {
 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { safeLocalStorage } from '../utils/safeStorage';
+import {
+    MicrophonePermissionError,
+    openNativeMicrophoneSettings,
+    requestAndAcquireMicrophoneStream,
+    stopMediaStreamTracks
+} from '../utils/microphonePermission';
 
 interface Message {
     id: string;
@@ -241,9 +247,14 @@ export const AiExecutiveCopilot: React.FC<AiExecutiveCopilotProps> = ({
 
     // Handle Voice Recording
     const startRecording = async () => {
+        let stream: MediaStream | null = null;
         try {
-            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-            const mediaRecorder = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+            const acquired = await requestAndAcquireMicrophoneStream();
+            stream = acquired.stream;
+            if (!stream) return;
+
+            const capturedStream = stream;
+            const mediaRecorder = new MediaRecorder(capturedStream);
             mediaRecorderRef.current = mediaRecorder;
             audioChunksRef.current = [];
 
@@ -254,8 +265,8 @@ export const AiExecutiveCopilot: React.FC<AiExecutiveCopilotProps> = ({
             };
 
             mediaRecorder.onstop = async () => {
-                const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
-                stream.getTracks().forEach(track => track.stop());
+                const audioBlob = new Blob(audioChunksRef.current, { type: mediaRecorder.mimeType || 'audio/webm' });
+                stopMediaStreamTracks(capturedStream);
                 await sendVoiceBlob(audioBlob);
             };
 
@@ -263,8 +274,32 @@ export const AiExecutiveCopilot: React.FC<AiExecutiveCopilotProps> = ({
             setIsRecording(true);
             toast.success('در حال ضبط صدا... صحبت کنید.');
         } catch (err: any) {
+            stopMediaStreamTracks(stream);
             console.error("Voice recording access error:", err);
-            toast.error('دسترسی به میکروفون امکان‌پذیر نیست یا رد شد.');
+            if (err instanceof MicrophonePermissionError) {
+                if (err.details.canOpenSettings) {
+                    toast((t) => (
+                        <div className="flex flex-col gap-2 text-xs" dir="rtl">
+                            <span className="font-bold text-zinc-900">{err.details.title}</span>
+                            <span className="text-zinc-600">{err.details.message}</span>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    toast.dismiss(t.id);
+                                    openNativeMicrophoneSettings();
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-blue-600 text-white font-bold text-[11px]"
+                            >
+                                باز کردن تنظیمات میکروفون
+                            </button>
+                        </div>
+                    ), { duration: 6000 });
+                } else {
+                    toast.error(err.details.message, { duration: 5000 });
+                }
+            } else {
+                toast.error('دسترسی به میکروفون امکان‌پذیر نیست یا رد شد.');
+            }
         }
     };
 
