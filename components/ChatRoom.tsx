@@ -700,6 +700,11 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
     const [isUploading, setIsUploading] = useState(false);
     const [isRecording, setIsRecording] = useState(false);
     const [recordingTime, setRecordingTime] = useState(0);
+    const [audioLevels, setAudioLevels] = useState<number[]>([22, 34, 26, 42, 30, 48, 28, 38, 24, 32]);
+    const [recordedDraft, setRecordedDraft] = useState<{ blob: Blob; url: string; mimeType: string; duration: number } | null>(null);
+    const [isPlayingDraft, setIsPlayingDraft] = useState(false);
+    const [draftPlaybackProgress, setDraftPlaybackProgress] = useState(0);
+    const [isSendingVoiceDraft, setIsSendingVoiceDraft] = useState(false);
     const [micPermissionModal, setMicPermissionModal] = useState<MicrophonePermissionDetails | null>(null);
     const [isRetryingMicPerm, setIsRetryingMicPerm] = useState(false);
     const mediaRecorderRef = useRef<MediaRecorder | null>(null);
@@ -707,7 +712,13 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
     const recordingTimerRef = useRef<any>(null);
     const recordedMimeTypeRef = useRef<string>('');
     const recordingStartTimeRef = useRef<number>(0);
-    const micButtonPressedRef = useRef<boolean>(false);
+    const recordingDurationSnapshotRef = useRef<number>(0);
+    const recordingStopIntentRef = useRef<'preview' | 'cancel'>('preview');
+    const activeMicStreamRef = useRef<MediaStream | null>(null);
+    const audioAnalyserRafRef = useRef<number | null>(null);
+    const audioContextRef = useRef<AudioContext | null>(null);
+    const draftAudioRef = useRef<HTMLAudioElement | null>(null);
+    const recordedDraftUrlRef = useRef<string | null>(null);
     const isRequestingMicRef = useRef<boolean>(false);
 
     const handleCopyMessage = (msg: ChatMessage) => {
@@ -2132,8 +2143,95 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         return '';
     };
 
+    const cleanupRecordingResources = () => {
+        if (recordingTimerRef.current) {
+            clearInterval(recordingTimerRef.current);
+            recordingTimerRef.current = null;
+        }
+        if (audioAnalyserRafRef.current !== null) {
+            cancelAnimationFrame(audioAnalyserRafRef.current);
+            audioAnalyserRafRef.current = null;
+        }
+        if (audioContextRef.current) {
+            try {
+                if (audioContextRef.current.state !== 'closed') {
+                    audioContextRef.current.close().catch(() => {});
+                }
+            } catch {}
+            audioContextRef.current = null;
+        }
+        if (activeMicStreamRef.current) {
+            stopMediaStreamTracks(activeMicStreamRef.current);
+            activeMicStreamRef.current = null;
+        }
+    };
+
+    const startAudioLevelMeter = (stream: MediaStream) => {
+        try {
+            const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+            if (!AudioCtx) return;
+            const ctx = new AudioCtx();
+            audioContextRef.current = ctx;
+            if (ctx.state === 'suspended') {
+                ctx.resume().catch(() => {});
+            }
+            const source = ctx.createMediaStreamSource(stream);
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 64;
+            analyser.smoothingTimeConstant = 0.72;
+            source.connect(analyser);
+            const dataArray = new Uint8Array(analyser.frequencyBinCount);
+            let lastUpdate = 0;
+
+            const tick = (now: number) => {
+                if (!audioContextRef.current) return;
+                if (now - lastUpdate >= 70) {
+                    lastUpdate = now;
+                    analyser.getByteFrequencyData(dataArray);
+                    const bars: number[] = [];
+                    const barCount = 10;
+                    const step = Math.max(1, Math.floor(dataArray.length / barCount));
+                    for (let i = 0; i < barCount; i++) {
+                        let sum = 0;
+                        for (let j = 0; j < step; j++) {
+                            sum += dataArray[i * step + j] || 0;
+                        }
+                        const avg = sum / step;
+                        const pct = Math.min(100, Math.max(18, Math.round((avg / 180) * 100)));
+                        bars.push(pct);
+                    }
+                    setAudioLevels(bars);
+                }
+                audioAnalyserRafRef.current = requestAnimationFrame(tick);
+            };
+            audioAnalyserRafRef.current = requestAnimationFrame(tick);
+        } catch {}
+    };
+
+    const createSafeMediaRecorder = (stream: MediaStream): { recorder: MediaRecorder; mimeType: string } => {
+        const candidates = [
+            'audio/webm;codecs=opus',
+            'audio/webm',
+            'audio/ogg;codecs=opus',
+            'audio/mp4',
+            'audio/aac'
+        ];
+        if (typeof MediaRecorder.isTypeSupported === 'function') {
+            for (const candidate of candidates) {
+                if (MediaRecorder.isTypeSupported(candidate)) {
+                    try {
+                        const recorder = new MediaRecorder(stream, { mimeType: candidate });
+                        return { recorder, mimeType: recorder.mimeType || candidate };
+                    } catch {}
+                }
+            }
+        }
+        const fallbackRecorder = new MediaRecorder(stream);
+        return { recorder: fallbackRecorder, mimeType: fallbackRecorder.mimeType || getBestMimeType() || 'audio/webm' };
+    };
+
     const startRecording = async () => {
-        if (isRecording || isRequestingMicRef.current) return;
+        if (isRecording || isRequestingMicRef.current || recordedDraft) return;
         isRequestingMicRef.current = true;
         let stream: MediaStream | null = null;
         try {
@@ -2144,20 +2242,6 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                 return;
             }
 
-            // If a native OS / browser permission popup appeared and the user lifted their finger to tap "Allow",
-            // or if this was a very brief tap that already released before stream opened, cleanly save permission & abort ghost recording.
-            if (!micButtonPressedRef.current) {
-                stopMediaStreamTracks(stream);
-                isRequestingMicRef.current = false;
-                if (acquired.prompted) {
-                    setMicPermissionModal(null);
-                    toast.success('دسترسی میکروفون فعال شد ✓ اکنون دکمه میکروفون را نگه دارید و صحبت کنید.', { duration: 4000 });
-                } else {
-                    toast('برای ضبط پیام صوتی، دکمه میکروفون را نگه دارید.', { duration: 2500 });
-                }
-                return;
-            }
-
             if (typeof MediaRecorder === 'undefined') {
                 stopMediaStreamTracks(stream);
                 isRequestingMicRef.current = false;
@@ -2165,121 +2249,98 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                 return;
             }
 
-            const mimeType = getBestMimeType();
-            const options = mimeType ? { mimeType } : undefined;
-            recordedMimeTypeRef.current = mimeType || '';
+            setMicPermissionModal(null);
+            activeMicStreamRef.current = stream;
+            recordingStopIntentRef.current = 'preview';
+            recordingDurationSnapshotRef.current = 0;
 
-            const capturedStream = stream;
-            const mediaRecorder = new MediaRecorder(capturedStream, options);
+            const { recorder: mediaRecorder, mimeType } = createSafeMediaRecorder(stream);
+            recordedMimeTypeRef.current = mimeType || '';
             mediaRecorderRef.current = mediaRecorder;
             audioChunksRef.current = [];
 
-            mediaRecorder.ondataavailable = (event) => { 
+            mediaRecorder.ondataavailable = (event) => {
                 if (event.data && event.data.size > 0) {
-                    audioChunksRef.current.push(event.data); 
+                    audioChunksRef.current.push(event.data);
                 }
             };
-            
-            mediaRecorder.onstop = async () => {
-                stopMediaStreamTracks(capturedStream);
 
-                const durationSec = Math.round((Date.now() - recordingStartTimeRef.current) / 1000);
+            mediaRecorder.onerror = (ev: any) => {
+                console.warn('MediaRecorder runtime error:', ev?.error || ev);
+                cleanupRecordingResources();
+                setIsRecording(false);
+                setRecordingTime(0);
+                toast.error('خطا در ضبط صدا رخ داد؛ لطفاً دوباره تلاش کنید.');
+            };
 
-                if (audioChunksRef.current.length === 0) {
-                    setIsRecording(false);
+            mediaRecorder.onstop = () => {
+                const intent = recordingStopIntentRef.current;
+                const snapshotDuration = recordingDurationSnapshotRef.current;
+                const elapsedFallback = Math.max(1, Math.round((Date.now() - recordingStartTimeRef.current) / 1000));
+                const durationSec = snapshotDuration > 0 ? snapshotDuration : elapsedFallback;
+                const chunks = [...audioChunksRef.current];
+                audioChunksRef.current = [];
+                mediaRecorderRef.current = null;
+
+                cleanupRecordingResources();
+                setIsRecording(false);
+                setRecordingTime(0);
+
+                if (intent === 'cancel') {
                     return;
                 }
 
-                // Construct blob with correct type
-                const finalMime = recordedMimeTypeRef.current || 'audio/webm';
-                const audioBlob = new Blob(audioChunksRef.current, { type: finalMime });
-                
-                // Only send if substantial data
-                if (audioBlob.size < 100) { 
-                    setIsUploading(false); 
-                    setIsRecording(false);
-                    return; 
+                if (chunks.length === 0) {
+                    toast.error('صدایی ضبط نشد؛ لطفاً میکروفون دستگاه را بررسی کنید و دوباره تلاش کنید.');
+                    return;
                 }
-                
-                setIsUploading(true);
-                const reader = new FileReader();
-                reader.readAsDataURL(audioBlob);
-                reader.onerror = () => {
-                    setIsUploading(false);
-                    setIsRecording(false);
-                    toast.error('خطا در خواندن فایل صوتی ضبط‌شده');
-                };
-                reader.onloadend = async () => {
-                    const base64 = (reader.result || '') as string;
-                    
-                    // Optimistic UI for Voice
-                    const tempId = generateUUID();
-                    const tempUrl = URL.createObjectURL(audioBlob);
-                    
-                    const currentVoiceReplyTo = replyingTo ? {
-                        id: replyingTo.id,
-                        sender: replyingTo.sender,
-                        message: replyingTo.message || (replyingTo.audioUrl ? 'پیام صوتی' : 'فایل')
-                    } : undefined;
 
-                    const tempMsg: ChatMessage = {
-                        id: tempId,
-                        sender: currentUser.fullName,
-                        senderUsername: currentUser.username,
-                        role: currentUser.role,
-                        message: '',
-                        timestamp: Date.now(),
-                        recipient: activeChannel?.type === 'private' ? activeChannel.id! : undefined,
-                        groupId: (activeChannel?.type === 'group' || activeChannel?.type === 'task_group') ? activeChannel.id! : undefined,
-                        audioUrl: tempUrl,
-                        audioDuration: durationSec,
-                        replyTo: currentVoiceReplyTo,
-                        readBy: [],
-                        isPending: true,
-                        uploadProgress: 0
-                    };
-                    
-                    setMessages(prev => [...prev, tempMsg]);
-                    setReplyingTo(null);
-                    setTimeout(scrollToBottom, 50);
-                    setIsUploading(false); // Hide spinner, show message immediately
-                    setIsRecording(false);
-                    audioChunksRef.current = [];
+                const chunkMime = chunks.find((c) => Boolean(c.type))?.type || '';
+                const finalMime = chunkMime || mediaRecorder.mimeType || recordedMimeTypeRef.current || 'audio/webm';
+                const audioBlob = new Blob(chunks, { type: finalMime });
 
-                    try {
-                        let ext = 'webm';
-                        if (finalMime.includes('mp4') || finalMime.includes('aac')) ext = 'm4a';
-                        else if (finalMime.includes('ogg')) ext = 'ogg';
+                if (audioBlob.size < 100) {
+                    toast.error('فایل صوتی بسیار کوتاه یا خالی بود؛ لطفاً دوباره ضبط کنید.');
+                    return;
+                }
 
-                        // Simulate progress for UI
-                        setTimeout(() => setMessages(prev => prev.map(m => m.id === tempId ? { ...m, uploadProgress: 50 } : m)), 200);
+                if (recordedDraftUrlRef.current) {
+                    try { URL.revokeObjectURL(recordedDraftUrlRef.current); } catch {}
+                    recordedDraftUrlRef.current = null;
+                }
 
-                        const result = await uploadFile(`voice_${Date.now()}.${ext}`, base64);
-                        
-                        // Update with real URL and same ID
-                        const realMsg = { ...tempMsg, audioUrl: result.url, replyTo: currentVoiceReplyTo, isPending: false, uploadProgress: undefined };
-                        await sendMessage(realMsg);
-                        
-                        setMessages(prev => prev.map(m => m.id === tempId ? realMsg : m));
-                        onRefresh();
-                    } catch (e: any) { 
-                        toast.error('خطا در ارسال ویس'); 
-                        setMessages(prev => prev.filter(m => m.id !== tempId));
-                    }
-                };
+                const draftUrl = URL.createObjectURL(audioBlob);
+                recordedDraftUrlRef.current = draftUrl;
+                setIsPlayingDraft(false);
+                setDraftPlaybackProgress(0);
+                setRecordedDraft({
+                    blob: audioBlob,
+                    url: draftUrl,
+                    mimeType: finalMime,
+                    duration: durationSec
+                });
             };
 
-            // Start WITHOUT timeslice to let browser manage buffer and headers correctly.
-            // This prevents corruption in some browsers (Safari/Mobile Chrome).
-            mediaRecorder.start(); 
+            const lowerMime = (mimeType || '').toLowerCase();
+            const useTimeslice = !lowerMime.includes('mp4') && !lowerMime.includes('aac');
+            if (useTimeslice) {
+                mediaRecorder.start(250);
+            } else {
+                mediaRecorder.start();
+            }
+
+            startAudioLevelMeter(stream);
             recordingStartTimeRef.current = Date.now();
             setIsRecording(true);
             setRecordingTime(0);
-            if(recordingTimerRef.current) clearInterval(recordingTimerRef.current);
-            recordingTimerRef.current = setInterval(() => setRecordingTime(prev => prev + 1), 1000);
+            if (recordingTimerRef.current) clearInterval(recordingTimerRef.current);
+            recordingTimerRef.current = setInterval(() => {
+                const secs = Math.max(0, Math.floor((Date.now() - recordingStartTimeRef.current) / 1000));
+                setRecordingTime(secs);
+            }, 250);
         } catch (err: any) {
             stopMediaStreamTracks(stream);
-            micButtonPressedRef.current = false;
+            cleanupRecordingResources();
             if (err instanceof MicrophonePermissionError) {
                 setMicPermissionModal(err.details);
             } else {
@@ -2298,28 +2359,180 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
     };
 
     const stopRecording = () => {
-        micButtonPressedRef.current = false;
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-            mediaRecorderRef.current.stop();
-            if(recordingTimerRef.current) {
-                clearInterval(recordingTimerRef.current);
-                recordingTimerRef.current = null;
+        recordingStopIntentRef.current = 'preview';
+        if (recordingStartTimeRef.current > 0) {
+            recordingDurationSnapshotRef.current = Math.max(1, Math.round((Date.now() - recordingStartTimeRef.current) / 1000));
+        }
+        if (recordingTimerRef.current) {
+            clearInterval(recordingTimerRef.current);
+            recordingTimerRef.current = null;
+        }
+        const rec = mediaRecorderRef.current;
+        if (rec && rec.state !== 'inactive') {
+            try {
+                if (typeof rec.requestData === 'function' && rec.state === 'recording') {
+                    rec.requestData();
+                }
+            } catch {}
+            try {
+                rec.stop();
+            } catch {
+                cleanupRecordingResources();
+                setIsRecording(false);
             }
+        } else {
+            cleanupRecordingResources();
+            setIsRecording(false);
         }
     };
 
-    const handleVoicePointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
-        if (e.pointerType === 'mouse' && e.button !== 0) return;
-        micButtonPressedRef.current = true;
-        const onWindowRelease = () => {
-            window.removeEventListener('pointerup', onWindowRelease);
-            window.removeEventListener('pointercancel', onWindowRelease);
-            stopRecording();
-        };
-        window.addEventListener('pointerup', onWindowRelease);
-        window.addEventListener('pointercancel', onWindowRelease);
-        startRecording();
+    const cancelRecording = () => {
+        recordingStopIntentRef.current = 'cancel';
+        if (recordingTimerRef.current) {
+            clearInterval(recordingTimerRef.current);
+            recordingTimerRef.current = null;
+        }
+        const rec = mediaRecorderRef.current;
+        if (rec && rec.state !== 'inactive') {
+            try {
+                rec.stop();
+            } catch {
+                cleanupRecordingResources();
+                setIsRecording(false);
+                setRecordingTime(0);
+            }
+        } else {
+            cleanupRecordingResources();
+            setIsRecording(false);
+            setRecordingTime(0);
+        }
     };
+
+    const discardVoiceDraft = () => {
+        if (draftAudioRef.current) {
+            try { draftAudioRef.current.pause(); } catch {}
+        }
+        setIsPlayingDraft(false);
+        setDraftPlaybackProgress(0);
+        if (recordedDraft?.url) {
+            try { URL.revokeObjectURL(recordedDraft.url); } catch {}
+        }
+        if (recordedDraftUrlRef.current) {
+            try { URL.revokeObjectURL(recordedDraftUrlRef.current); } catch {}
+            recordedDraftUrlRef.current = null;
+        }
+        setRecordedDraft(null);
+    };
+
+    const toggleDraftPlayback = () => {
+        const audio = draftAudioRef.current;
+        if (!audio) return;
+        if (isPlayingDraft) {
+            audio.pause();
+            setIsPlayingDraft(false);
+        } else {
+            audio.play()
+                .then(() => setIsPlayingDraft(true))
+                .catch(() => toast.error('امکان پخش پیش‌نمایش صدا وجود ندارد.'));
+        }
+    };
+
+    const sendVoiceDraft = async () => {
+        if (!recordedDraft || isSendingVoiceDraft) return;
+        const draftToSend = recordedDraft;
+        if (draftAudioRef.current) {
+            try { draftAudioRef.current.pause(); } catch {}
+        }
+        setIsPlayingDraft(false);
+        setIsSendingVoiceDraft(true);
+
+        const reader = new FileReader();
+        reader.onerror = () => {
+            setIsSendingVoiceDraft(false);
+            toast.error('خطا در خواندن فایل صوتی ضبط‌شده');
+        };
+        reader.onloadend = async () => {
+            const base64 = (reader.result || '') as string;
+            const tempId = generateUUID();
+            const tempUrl = draftToSend.url;
+
+            const currentVoiceReplyTo = replyingTo ? {
+                id: replyingTo.id,
+                sender: replyingTo.sender,
+                message: replyingTo.message || (replyingTo.audioUrl ? 'پیام صوتی' : 'فایل')
+            } : undefined;
+
+            const tempMsg: ChatMessage = {
+                id: tempId,
+                sender: currentUser.fullName,
+                senderUsername: currentUser.username,
+                role: currentUser.role,
+                message: '',
+                timestamp: Date.now(),
+                recipient: activeChannel?.type === 'private' ? activeChannel.id! : undefined,
+                groupId: (activeChannel?.type === 'group' || activeChannel?.type === 'task_group') ? activeChannel.id! : undefined,
+                audioUrl: tempUrl,
+                audioDuration: draftToSend.duration,
+                replyTo: currentVoiceReplyTo,
+                readBy: [],
+                isPending: true,
+                uploadProgress: 0
+            };
+
+            setMessages(prev => [...prev, tempMsg]);
+            setReplyingTo(null);
+            setRecordedDraft(null);
+            recordedDraftUrlRef.current = null;
+            setDraftPlaybackProgress(0);
+            setIsSendingVoiceDraft(false);
+            setTimeout(scrollToBottom, 50);
+
+            try {
+                const lowerMime = (draftToSend.mimeType || '').toLowerCase();
+                let ext = 'webm';
+                if (lowerMime.includes('mp4') || lowerMime.includes('aac')) ext = 'm4a';
+                else if (lowerMime.includes('ogg')) ext = 'ogg';
+
+                setTimeout(() => setMessages(prev => prev.map(m => m.id === tempId ? { ...m, uploadProgress: 50 } : m)), 200);
+
+                const result = await uploadFile(`voice_${Date.now()}.${ext}`, base64);
+                const realMsg = { ...tempMsg, audioUrl: result.url, replyTo: currentVoiceReplyTo, isPending: false, uploadProgress: undefined };
+                await sendMessage(realMsg);
+
+                setMessages(prev => prev.map(m => m.id === tempId ? realMsg : m));
+                try { URL.revokeObjectURL(tempUrl); } catch {}
+                onRefresh();
+            } catch (e: any) {
+                toast.error('خطا در ارسال ویس');
+                setMessages(prev => prev.filter(m => m.id !== tempId));
+                try { URL.revokeObjectURL(tempUrl); } catch {}
+            }
+        };
+        reader.readAsDataURL(draftToSend.blob);
+    };
+
+    useEffect(() => {
+        return () => {
+            recordingStopIntentRef.current = 'cancel';
+            if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+                try { mediaRecorderRef.current.stop(); } catch {}
+            }
+            cleanupRecordingResources();
+            if (recordedDraftUrlRef.current) {
+                try { URL.revokeObjectURL(recordedDraftUrlRef.current); } catch {}
+                recordedDraftUrlRef.current = null;
+            }
+        };
+    }, []);
+
+    useEffect(() => {
+        if (isRecording) {
+            cancelRecording();
+        }
+        if (recordedDraftUrlRef.current) {
+            discardVoiceDraft();
+        }
+    }, [activeChannel?.id, activeChannel?.type]);
 
     const handleRetryMicPermission = async () => {
         if (isRetryingMicPerm) return;
@@ -2327,7 +2540,7 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
         try {
             await requestAndAcquireMicrophoneStream({ requestOnly: true });
             setMicPermissionModal(null);
-            toast.success('دسترسی میکروفون فعال شد ✓ اکنون دکمه میکروفون را نگه دارید و صحبت کنید.', { duration: 4000 });
+            toast.success('دسترسی میکروفون فعال شد ✓ اکنون روی دکمه میکروفون بزنید تا ضبط شروع شود.', { duration: 4000 });
         } catch (err: any) {
             if (err instanceof MicrophonePermissionError) {
                 setMicPermissionModal(err.details);
@@ -4018,122 +4231,233 @@ const ChatRoom: React.FC<ChatRoomProps> = ({ currentUser, preloadedMessages, onR
                                     <input type="file" ref={fileInputRef} className="hidden" onChange={handleFileUpload}/>
                                     <input type="file" ref={pdfInputRef} className="hidden" accept=".pdf,application/pdf" onChange={handleFileUpload}/>
 
-                                    {/* Unified Compact Messenger Input Capsule */}
-                                    <div className={`flex-1 rounded-2xl flex items-center px-2 py-1 min-h-[38px] sm:min-h-[42px] relative transition-all duration-200 border gap-1 ${
-                                        inputText.length > 0 
-                                            ? 'bg-white dark:bg-zinc-800/95 border-blue-500/50 dark:border-blue-500/60 shadow-xs ring-1 ring-blue-500/20' 
-                                            : 'bg-zinc-100 dark:bg-zinc-800/80 border-zinc-200/80 dark:border-zinc-700/60 focus-within:border-blue-500/40 focus-within:bg-white dark:focus-within:bg-zinc-800'
-                                    }`}>
-                                        
-                                        {/* Paperclip Button */}
-                                        <div className="relative shrink-0">
-                                            <button 
-                                                onClick={() => document.getElementById('chat-file-menu')?.classList.toggle('hidden')} 
-                                                className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center text-zinc-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-700/60 rounded-full transition-all active:scale-95 cursor-pointer"
-                                                title="افزودن پیوست"
+                                    {isRecording ? (
+                                        <div className="flex-1 flex items-center justify-between gap-2 bg-rose-50 dark:bg-rose-950/35 border border-rose-200/80 dark:border-rose-800/60 rounded-2xl px-2.5 py-1.5 min-h-[42px] animate-fade-in">
+                                            <button
+                                                type="button"
+                                                onClick={cancelRecording}
+                                                className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-zinc-800 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 border border-rose-200/70 dark:border-rose-800/50 text-xs font-extrabold flex items-center gap-1 shrink-0 transition-all active:scale-95 cursor-pointer"
+                                                title="لغو ضبط صدا"
                                             >
-                                                <Paperclip size={17} />
+                                                <Trash2 size={14} />
+                                                <span>لغو</span>
                                             </button>
 
-                                            {/* Attachment Dropup Menu */}
-                                            <div id="chat-file-menu" className="hidden absolute bottom-12 right-0 glass-panel shadow-2xl rounded-2xl border border-zinc-200/80 dark:border-zinc-800/80 p-1.5 flex flex-col gap-1 min-w-[170px] animate-scale-in z-50 backdrop-blur-xl bg-white/95 dark:bg-zinc-900/95">
-                                                <button onClick={() => { galleryInputRef.current?.click(); document.getElementById('chat-file-menu')?.classList.add('hidden'); }} className="flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/40 p-2 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 transition-colors">
-                                                    <ImageIcon size={16} className="text-blue-500"/> 
-                                                    <span>{hasPhoneGallery() ? 'گالری (عکس / فیلم)' : 'تصویر و ویدیو'}</span>
-                                                </button>
-                                                <button onClick={() => { pdfInputRef.current?.click(); document.getElementById('chat-file-menu')?.classList.add('hidden'); }} className="flex items-center gap-2 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-2 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 transition-colors">
-                                                    <FileText size={16} className="text-rose-500"/> 
-                                                    <span>سند PDF (پیش‌نمایش آنلاین)</span>
-                                                </button>
-                                                <button onClick={() => { fileInputRef.current?.click(); document.getElementById('chat-file-menu')?.classList.add('hidden'); }} className="flex items-center gap-2 hover:bg-amber-50 dark:hover:bg-amber-950/40 p-2 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 transition-colors">
-                                                    <File size={16} className="text-amber-500"/> 
-                                                    <span>سند و فایل</span>
-                                                </button>
+                                            <div className="flex-1 flex items-center justify-center gap-2 sm:gap-2.5 min-w-0">
+                                                <span className="w-2.5 h-2.5 rounded-full bg-rose-600 animate-pulse shrink-0 ring-4 ring-rose-500/20" />
+                                                <span className="font-mono text-sm font-black text-rose-700 dark:text-rose-300 tabular-nums shrink-0" dir="ltr">
+                                                    {formatTime(recordingTime)}
+                                                </span>
+                                                <div className="flex items-center gap-[2px] sm:gap-[3px] h-4 sm:h-5" dir="ltr">
+                                                    {audioLevels.map((lvl, idx) => (
+                                                        <span
+                                                            key={idx}
+                                                            className="w-[2.5px] sm:w-[3px] rounded-full bg-rose-500/85 dark:bg-rose-400 transition-all duration-75"
+                                                            style={{ height: `${Math.max(20, Math.min(100, lvl))}%` }}
+                                                        />
+                                                    ))}
+                                                </div>
+                                                <span className="hidden sm:inline text-[11px] font-bold text-rose-600/90 dark:text-rose-300/90 truncate">
+                                                    در حال ضبط صدا...
+                                                </span>
                                             </div>
+
+                                            <button
+                                                type="button"
+                                                onClick={stopRecording}
+                                                className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white text-xs font-black flex items-center gap-1.5 shadow-sm shadow-rose-500/30 shrink-0 transition-all active:scale-95 cursor-pointer"
+                                                title="توقف ضبط و بررسی پیام صوتی"
+                                            >
+                                                <Square size={12} fill="currentColor" />
+                                                <span>توقف</span>
+                                            </button>
                                         </div>
+                                    ) : recordedDraft ? (
+                                        <div className="flex-1 flex items-center justify-between gap-2 bg-blue-50/90 dark:bg-blue-950/35 border border-blue-200/80 dark:border-blue-800/60 rounded-2xl px-2.5 py-1.5 min-h-[42px] animate-fade-in">
+                                            <audio
+                                                ref={draftAudioRef}
+                                                src={recordedDraft.url}
+                                                onTimeUpdate={() => {
+                                                    const audio = draftAudioRef.current;
+                                                    if (!audio) return;
+                                                    const dur = (audio.duration && audio.duration !== Infinity && !isNaN(audio.duration))
+                                                        ? audio.duration
+                                                        : recordedDraft.duration;
+                                                    if (dur > 0) {
+                                                        setDraftPlaybackProgress(Math.min(100, (audio.currentTime / dur) * 100));
+                                                    }
+                                                }}
+                                                onEnded={() => {
+                                                    setIsPlayingDraft(false);
+                                                    setDraftPlaybackProgress(0);
+                                                }}
+                                                onLoadedMetadata={() => {
+                                                    const audio = draftAudioRef.current;
+                                                    if (!audio) return;
+                                                    if (audio.duration && audio.duration !== Infinity && !isNaN(audio.duration)) {
+                                                        const exactSec = Math.max(1, Math.round(audio.duration));
+                                                        setRecordedDraft(prev => prev ? { ...prev, duration: exactSec } : prev);
+                                                    }
+                                                }}
+                                                preload="metadata"
+                                                className="hidden"
+                                            />
 
-                                        {/* Smile / Emoji Button */}
-                                        <button 
-                                            onClick={() => setShowStickerPicker(prev => !prev)} 
-                                            className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full transition-all shrink-0 active:scale-95 cursor-pointer ${
-                                                showStickerPicker 
-                                                    ? 'text-amber-500 bg-amber-100/80 dark:bg-amber-950/70' 
-                                                    : 'text-zinc-500 hover:text-amber-500 dark:text-zinc-400 dark:hover:text-amber-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-700/60'
-                                            }`}
-                                            title="استیکرها و ایموجی‌ها"
-                                        >
-                                            <Smile size={17} />
-                                        </button>
+                                            <button
+                                                type="button"
+                                                onClick={discardVoiceDraft}
+                                                disabled={isSendingVoiceDraft}
+                                                className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-zinc-800 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-900/50 border border-rose-200/70 dark:border-rose-800/50 text-xs font-extrabold flex items-center gap-1 shrink-0 transition-all active:scale-95 cursor-pointer disabled:opacity-50"
+                                                title="لغو و حذف ویس ضبط‌شده"
+                                            >
+                                                <Trash2 size={14} />
+                                                <span>لغو</span>
+                                            </button>
 
-                                        {/* AtSign / Mention Button */}
-                                        <button 
-                                            type="button"
-                                            onClick={handleTriggerMentionButton}
-                                            className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full transition-all shrink-0 active:scale-95 cursor-pointer ${
-                                                mentionQuery 
-                                                    ? 'text-blue-600 bg-blue-100/80 dark:bg-blue-950/70 font-bold' 
-                                                    : 'text-zinc-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-700/60'
-                                            }`}
-                                            title="تگ و منشن کردن افراد (@)"
-                                        >
-                                            <AtSign size={17} />
-                                        </button>
+                                            <div className="flex-1 flex items-center gap-2 min-w-0 px-1">
+                                                <button
+                                                    type="button"
+                                                    onClick={toggleDraftPlayback}
+                                                    className="w-8 h-8 rounded-full bg-blue-600 hover:bg-blue-700 text-white flex items-center justify-center shrink-0 shadow-xs transition-all active:scale-95 cursor-pointer"
+                                                    title={isPlayingDraft ? 'توقف پخش' : 'شنیدن ویس ضبط‌شده'}
+                                                >
+                                                    {isPlayingDraft ? <Pause size={14} fill="currentColor" /> : <Play size={14} fill="currentColor" className="ml-0.5" />}
+                                                </button>
+                                                <div className="flex-1 h-2 rounded-full bg-blue-200/80 dark:bg-blue-900/60 overflow-hidden" dir="ltr">
+                                                    <div
+                                                        className="h-full bg-blue-600 dark:bg-blue-400 transition-all duration-100"
+                                                        style={{ width: `${draftPlaybackProgress}%` }}
+                                                    />
+                                                </div>
+                                                <span className="font-mono text-xs font-black text-blue-700 dark:text-blue-300 tabular-nums shrink-0" dir="ltr">
+                                                    {formatTime(recordedDraft.duration)}
+                                                </span>
+                                            </div>
 
-                                        {/* Unified Seamless Auto-resizing Text Input */}
-                                        <textarea 
-                                            ref={inputAreaRef}
-                                            value={inputText}
-                                            onFocus={() => {
-                                                if (window.scrollY > 0 || window.scrollX > 0) {
-                                                    window.scrollTo(0, 0);
-                                                }
-                                                setTimeout(() => scrollToBottom('auto'), 120);
-                                                setTimeout(() => scrollToBottom('auto'), 320);
-                                            }}
-                                            onPaste={handlePaste}
-                                            onChange={handleTextareaChange}
-                                            onKeyDown={handleKeyDown}
-                                            placeholder="نوشتن پیام... (برای تگ افراد @ تایپ کنید)"
-                                            className="bg-transparent border-none outline-none w-full text-xs sm:text-sm resize-none custom-scrollbar relative z-10 placeholder-zinc-400 dark:placeholder-zinc-500 text-zinc-800 dark:text-zinc-100 font-medium leading-normal py-1 px-1"
-                                            rows={1}
-                                            style={{ height: 'auto', minHeight: '24px', maxHeight: '140px' }}
-                                        />
-                                    </div>
-
-                                    {/* Sleek Send / Voice Action Button */}
-                                    {inputText.trim() || isUploading || localSharedData?.fileUrl ? (
-                                        <button 
-                                            onClick={handleSendMessage} 
-                                            disabled={isUploading}
-                                            className="w-9 h-9 sm:w-10 sm:h-10 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-full shadow-sm transition-all active:scale-95 shrink-0 flex items-center justify-center cursor-pointer group"
-                                            title="ارسال پیام"
-                                        >
-                                            {isUploading ? (
-                                                <Loader2 size={16} className="animate-spin text-white"/>
-                                            ) : (
-                                                <Send size={16} className="text-white transform -rotate-45 rtl:-rotate-135 transition-transform group-hover:scale-110" />
-                                            )}
-                                        </button>
+                                            <button
+                                                type="button"
+                                                onClick={sendVoiceDraft}
+                                                disabled={isSendingVoiceDraft}
+                                                className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-xs font-black flex items-center gap-1.5 shadow-sm shadow-emerald-500/25 shrink-0 transition-all active:scale-95 cursor-pointer disabled:opacity-60"
+                                                title="ارسال پیام صوتی"
+                                            >
+                                                {isSendingVoiceDraft ? (
+                                                    <Loader2 size={14} className="animate-spin" />
+                                                ) : (
+                                                    <Send size={14} className="transform -rotate-45 rtl:-rotate-135" />
+                                                )}
+                                                <span>ارسال</span>
+                                            </button>
+                                        </div>
                                     ) : (
-                                        <button 
-                                            type="button"
-                                            onPointerDown={handleVoicePointerDown}
-                                            onPointerUp={stopRecording}
-                                            onPointerCancel={stopRecording}
-                                            onContextMenu={(e) => e.preventDefault()}
-                                            className={`w-9 h-9 sm:w-10 sm:h-10 rounded-full shadow-xs transition-all active:scale-95 shrink-0 flex items-center justify-center cursor-pointer select-none touch-none ${
-                                                isRecording 
-                                                    ? 'bg-rose-500 text-white scale-105 shadow-rose-500/40 animate-pulse' 
-                                                    : 'bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-blue-600 hover:text-white dark:hover:bg-blue-600'
-                                            }`}
-                                            title="پیام صوتی (نگه دارید)"
-                                        >
-                                            {isRecording ? (
-                                                <span className="text-white font-mono text-[11px] font-bold">{formatTime(recordingTime)}</span>
+                                        <>
+                                            {/* Unified Compact Messenger Input Capsule */}
+                                            <div className={`flex-1 rounded-2xl flex items-center px-2 py-1 min-h-[38px] sm:min-h-[42px] relative transition-all duration-200 border gap-1 ${
+                                                inputText.length > 0 
+                                                    ? 'bg-white dark:bg-zinc-800/95 border-blue-500/50 dark:border-blue-500/60 shadow-xs ring-1 ring-blue-500/20' 
+                                                    : 'bg-zinc-100 dark:bg-zinc-800/80 border-zinc-200/80 dark:border-zinc-700/60 focus-within:border-blue-500/40 focus-within:bg-white dark:focus-within:bg-zinc-800'
+                                            }`}>
+                                                
+                                                {/* Paperclip Button */}
+                                                <div className="relative shrink-0">
+                                                    <button 
+                                                        onClick={() => document.getElementById('chat-file-menu')?.classList.toggle('hidden')} 
+                                                        className="w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center text-zinc-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-700/60 rounded-full transition-all active:scale-95 cursor-pointer"
+                                                        title="افزودن پیوست"
+                                                    >
+                                                        <Paperclip size={17} />
+                                                    </button>
+
+                                                    {/* Attachment Dropup Menu */}
+                                                    <div id="chat-file-menu" className="hidden absolute bottom-12 right-0 glass-panel shadow-2xl rounded-2xl border border-zinc-200/80 dark:border-zinc-800/80 p-1.5 flex flex-col gap-1 min-w-[170px] animate-scale-in z-50 backdrop-blur-xl bg-white/95 dark:bg-zinc-900/95">
+                                                        <button onClick={() => { galleryInputRef.current?.click(); document.getElementById('chat-file-menu')?.classList.add('hidden'); }} className="flex items-center gap-2 hover:bg-blue-50 dark:hover:bg-blue-950/40 p-2 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 transition-colors">
+                                                            <ImageIcon size={16} className="text-blue-500"/> 
+                                                            <span>{hasPhoneGallery() ? 'گالری (عکس / فیلم)' : 'تصویر و ویدیو'}</span>
+                                                        </button>
+                                                        <button onClick={() => { pdfInputRef.current?.click(); document.getElementById('chat-file-menu')?.classList.add('hidden'); }} className="flex items-center gap-2 hover:bg-rose-50 dark:hover:bg-rose-950/40 p-2 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 transition-colors">
+                                                            <FileText size={16} className="text-rose-500"/> 
+                                                            <span>سند PDF (پیش‌نمایش آنلاین)</span>
+                                                        </button>
+                                                        <button onClick={() => { fileInputRef.current?.click(); document.getElementById('chat-file-menu')?.classList.add('hidden'); }} className="flex items-center gap-2 hover:bg-amber-50 dark:hover:bg-amber-950/40 p-2 rounded-xl text-xs font-bold text-zinc-700 dark:text-zinc-200 transition-colors">
+                                                            <File size={16} className="text-amber-500"/> 
+                                                            <span>سند و فایل</span>
+                                                        </button>
+                                                    </div>
+                                                </div>
+
+                                                {/* Smile / Emoji Button */}
+                                                <button 
+                                                    onClick={() => setShowStickerPicker(prev => !prev)} 
+                                                    className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full transition-all shrink-0 active:scale-95 cursor-pointer ${
+                                                        showStickerPicker 
+                                                            ? 'text-amber-500 bg-amber-100/80 dark:bg-amber-950/70' 
+                                                            : 'text-zinc-500 hover:text-amber-500 dark:text-zinc-400 dark:hover:text-amber-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-700/60'
+                                                    }`}
+                                                    title="استیکرها و ایموجی‌ها"
+                                                >
+                                                    <Smile size={17} />
+                                                </button>
+
+                                                {/* AtSign / Mention Button */}
+                                                <button 
+                                                    type="button"
+                                                    onClick={handleTriggerMentionButton}
+                                                    className={`w-7 h-7 sm:w-8 sm:h-8 flex items-center justify-center rounded-full transition-all shrink-0 active:scale-95 cursor-pointer ${
+                                                        mentionQuery 
+                                                            ? 'text-blue-600 bg-blue-100/80 dark:bg-blue-950/70 font-bold' 
+                                                            : 'text-zinc-500 hover:text-blue-600 dark:text-zinc-400 dark:hover:text-blue-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-700/60'
+                                                    }`}
+                                                    title="تگ و منشن کردن افراد (@)"
+                                                >
+                                                    <AtSign size={17} />
+                                                </button>
+
+                                                {/* Unified Seamless Auto-resizing Text Input */}
+                                                <textarea 
+                                                    ref={inputAreaRef}
+                                                    value={inputText}
+                                                    onFocus={() => {
+                                                        if (window.scrollY > 0 || window.scrollX > 0) {
+                                                            window.scrollTo(0, 0);
+                                                        }
+                                                        setTimeout(() => scrollToBottom('auto'), 120);
+                                                        setTimeout(() => scrollToBottom('auto'), 320);
+                                                    }}
+                                                    onPaste={handlePaste}
+                                                    onChange={handleTextareaChange}
+                                                    onKeyDown={handleKeyDown}
+                                                    placeholder="نوشتن پیام... (برای تگ افراد @ تایپ کنید)"
+                                                    className="bg-transparent border-none outline-none w-full text-xs sm:text-sm resize-none custom-scrollbar relative z-10 placeholder-zinc-400 dark:placeholder-zinc-500 text-zinc-800 dark:text-zinc-100 font-medium leading-normal py-1 px-1"
+                                                    rows={1}
+                                                    style={{ height: 'auto', minHeight: '24px', maxHeight: '140px' }}
+                                                />
+                                            </div>
+
+                                            {/* Sleek Send / Voice Action Button */}
+                                            {inputText.trim() || isUploading || localSharedData?.fileUrl ? (
+                                                <button 
+                                                    onClick={handleSendMessage} 
+                                                    disabled={isUploading}
+                                                    className="w-9 h-9 sm:w-10 sm:h-10 bg-blue-600 hover:bg-blue-700 active:bg-blue-800 text-white rounded-full shadow-sm transition-all active:scale-95 shrink-0 flex items-center justify-center cursor-pointer group"
+                                                    title="ارسال پیام"
+                                                >
+                                                    {isUploading ? (
+                                                        <Loader2 size={16} className="animate-spin text-white"/>
+                                                    ) : (
+                                                        <Send size={16} className="text-white transform -rotate-45 rtl:-rotate-135 transition-transform group-hover:scale-110" />
+                                                    )}
+                                                </button>
                                             ) : (
-                                                <Mic size={17} />
+                                                <button 
+                                                    type="button"
+                                                    onClick={startRecording}
+                                                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-full shadow-xs transition-all active:scale-95 shrink-0 flex items-center justify-center cursor-pointer bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-blue-600 hover:text-white dark:hover:bg-blue-600"
+                                                    title="شروع ضبط پیام صوتی"
+                                                >
+                                                    <Mic size={17} />
+                                                </button>
                                             )}
-                                        </button>
+                                        </>
                                     )}
                                 </>
                             )}
