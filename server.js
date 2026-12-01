@@ -19750,6 +19750,7 @@ app.get('/api/crm/lottery/campaigns/:id/codes', (req, res) => {
                     baleUrl: links.baleUrl,
                     telegramAddress: links.telegramAddress,
                     baleAddress: links.baleAddress,
+                    webChoiceUrl: links.webChoiceUrl,
                     primaryQrUrl: preferredUrl || links.primaryQrUrl
                 };
             });
@@ -19796,6 +19797,9 @@ app.post('/api/crm/lottery/campaigns/:id/codes', (req, res) => {
                 ...c,
                 telegramUrl: links.telegramUrl,
                 baleUrl: links.baleUrl,
+                telegramAddress: links.telegramAddress,
+                baleAddress: links.baleAddress,
+                webChoiceUrl: links.webChoiceUrl,
                 primaryQrUrl: (campaign.targetPlatform === 'bale' ? links.baleUrl : links.telegramUrl) || links.primaryQrUrl
             };
         });
@@ -19895,6 +19899,77 @@ app.post('/api/crm/lottery/draws/:drawId/notify', async (req, res) => {
         return res.status(400).json({ error: err?.message || 'خطا در ارسال پیام تبریک به برنده' });
     }
 });
+
+const handlePublicLotteryLookup = (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    try {
+        const db = getDb();
+        lotteryService.ensureLotteryCollections(db);
+        const settings = db.settings || {};
+        const rawCode = String(req.params.code || req.query.code || '').trim();
+        const cleanCode = lotteryService.normalizeLotteryCodeInput(rawCode);
+        const links = lotteryService.buildLotteryBotLinks(settings, cleanCode);
+
+        const botLinks = {
+            tgHandle: links.tgHandle || 'LepanBaftBot',
+            baleHandle: links.baleHandle || 'lepanbaft_bot',
+            telegramAddress: links.telegramAddress || '@LepanBaftBot',
+            baleAddress: links.baleAddress || '@lepanbaft_bot',
+            telegramUrl: links.telegramUrl || (cleanCode ? `https://t.me/LepanBaftBot?start=${encodeURIComponent(`lot_${cleanCode}`)}` : 'https://t.me/LepanBaftBot'),
+            baleUrl: links.baleUrl || (cleanCode ? `https://ble.ir/lepanbaft_bot?start=${encodeURIComponent(`lot_${cleanCode}`)}` : 'https://ble.ir/lepanbaft_bot'),
+            webChoiceUrl: links.webChoiceUrl
+        };
+
+        let codeInfo = null;
+        if (cleanCode) {
+            const codeRecord = (db.lotteryCodes || []).find(
+                c => lotteryService.normalizeLotteryCodeInput(c.code) === cleanCode
+            );
+            const campaign = codeRecord
+                ? (db.lotteryCampaigns || []).find(cmp => cmp.id === codeRecord.campaignId)
+                : null;
+            codeInfo = {
+                code: cleanCode,
+                exists: Boolean(codeRecord),
+                status: codeRecord ? codeRecord.status : 'unknown',
+                campaignTitle: campaign?.title || '',
+                drawDateShamsi: campaign?.drawDateShamsi || '',
+                campaignStatus: campaign?.status || '',
+                prizes: Array.isArray(campaign?.prizes)
+                    ? campaign.prizes.map(p => ({ rank: p.rank, title: p.title, winnerCount: p.winnerCount }))
+                    : []
+            };
+        } else {
+            const activeCampaign = (db.lotteryCampaigns || []).find(cmp => cmp.status === 'active') || (db.lotteryCampaigns || [])[0] || null;
+            if (activeCampaign) {
+                codeInfo = {
+                    code: '',
+                    exists: false,
+                    status: 'none',
+                    campaignTitle: activeCampaign.title || '',
+                    drawDateShamsi: activeCampaign.drawDateShamsi || '',
+                    campaignStatus: activeCampaign.status || '',
+                    prizes: Array.isArray(activeCampaign.prizes)
+                        ? activeCampaign.prizes.map(p => ({ rank: p.rank, title: p.title, winnerCount: p.winnerCount }))
+                        : []
+                };
+            }
+        }
+
+        return res.json({
+            success: true,
+            companyName: (Array.isArray(settings.companyNames) && settings.companyNames[0]) || 'شرکت لپان بافت',
+            botLinks,
+            codeInfo
+        });
+    } catch (err) {
+        console.error('GET /api/public/lottery error:', err);
+        return res.status(500).json({ error: 'خطا در دریافت اطلاعات قرعه‌کشی' });
+    }
+};
+
+app.get('/api/public/lottery', handlePublicLotteryLookup);
+app.get('/api/public/lottery/:code', handlePublicLotteryLookup);
 
 // --- CCTI PERSONNEL ACCOUNTS & ARCHIVES PERMANENT SERVER STORAGE ---
 app.get('/api/ccti/data', (req, res) => {

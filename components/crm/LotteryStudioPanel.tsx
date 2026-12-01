@@ -9,14 +9,18 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  ExternalLink,
   FileSpreadsheet,
+  Globe,
   LayoutGrid,
   Loader2,
+  MessageSquare,
   Plus,
   Printer,
   QrCode,
   RefreshCw,
   Search,
+  Send,
   Sparkles,
   Tag,
   Ticket,
@@ -44,6 +48,7 @@ interface EnrichedLotteryCode extends LotteryCode {
   baleUrl?: string;
   telegramAddress?: string;
   baleAddress?: string;
+  webChoiceUrl?: string;
   primaryQrUrl?: string;
 }
 
@@ -52,8 +57,11 @@ interface BotLinksInfo {
   baleHandle?: string;
   telegramAddress?: string;
   baleAddress?: string;
+  telegramBaseUrl?: string;
+  baleBaseUrl?: string;
   telegramUrl?: string;
   baleUrl?: string;
+  webChoiceUrl?: string;
   primaryQrUrl?: string;
 }
 
@@ -69,8 +77,8 @@ export const LotteryStudioPanel: React.FC = () => {
   const [studioTab, setStudioTab] = useState<'codes' | 'print'>('codes');
   const [printFormat, setPrintFormat] = useState<'a4_cards' | 'carton_stickers'>('a4_cards');
   const [printScope, setPrintScope] = useState<'unused' | 'all'>('unused');
-  const [qrTargetOverride, setQrTargetOverride] = useState<'campaign' | 'telegram' | 'bale'>('campaign');
-  const [qrMap, setQrMap] = useState<Record<string, string>>({});
+  const [qrTargetOverride, setQrTargetOverride] = useState<'both' | 'chooser' | 'telegram' | 'bale'>('both');
+  const [qrPairMap, setQrPairMap] = useState<Record<string, { telegram?: string; bale?: string; chooser?: string }>>({});
   const [generatingQr, setGeneratingQr] = useState(false);
 
   // Filters & actions
@@ -183,14 +191,38 @@ export const LotteryStudioPanel: React.FC = () => {
     return base.slice(0, 120);
   }, [codes, printScope]);
 
-  const resolveCodeQrUrl = (codeItem: EnrichedLotteryCode) => {
-    if (qrTargetOverride === 'telegram') {
-      return codeItem.telegramUrl || codeItem.baleUrl || codeItem.primaryQrUrl || codeItem.code;
-    }
-    if (qrTargetOverride === 'bale') {
-      return codeItem.baleUrl || codeItem.telegramUrl || codeItem.primaryQrUrl || codeItem.code;
-    }
-    return codeItem.primaryQrUrl || codeItem.telegramUrl || codeItem.baleUrl || codeItem.code;
+  const resolveCodeTelegramUrl = (codeItem: EnrichedLotteryCode) => {
+    if (codeItem.telegramUrl) return codeItem.telegramUrl;
+    if (botLinks.tgHandle) return `https://t.me/${botLinks.tgHandle}?start=${encodeURIComponent(`lot_${codeItem.code}`)}`;
+    return '';
+  };
+
+  const resolveCodeBaleUrl = (codeItem: EnrichedLotteryCode) => {
+    if (codeItem.baleUrl) return codeItem.baleUrl;
+    if (botLinks.baleHandle) return `https://ble.ir/${botLinks.baleHandle}?start=${encodeURIComponent(`lot_${codeItem.code}`)}`;
+    return '';
+  };
+
+  const resolveCodeChooserUrl = (codeItem: EnrichedLotteryCode) => {
+    if (codeItem.webChoiceUrl) return codeItem.webChoiceUrl;
+    const base = botLinks.webChoiceUrl
+      ? botLinks.webChoiceUrl.split('?')[0]
+      : `${typeof window !== 'undefined' ? window.location.origin : 'https://dlkam.ir'}/#lottery`;
+    return `${base}?code=${encodeURIComponent(codeItem.code)}`;
+  };
+
+  const formatDualShareText = (codeItem: EnrichedLotteryCode) => {
+    const tg = resolveCodeTelegramUrl(codeItem);
+    const bale = resolveCodeBaleUrl(codeItem);
+    const web = resolveCodeChooserUrl(codeItem);
+    const lines = [
+      `🎟️ کد قرعه‌کشی شما: ${codeItem.code}`,
+      `برای ثبت کد، به دلخواه از طریق بله یا تلگرام وارد شوید:`
+    ];
+    if (bale) lines.push(`🟢 ربات بله: ${bale}`);
+    if (tg) lines.push(`🔵 ربات تلگرام: ${tg}`);
+    if (web) lines.push(`🌐 صفحه انتخاب سریع: ${web}`);
+    return lines.join('\n');
   };
 
   // Generate QR data URLs whenever printable codes or QR target changes
@@ -199,23 +231,41 @@ export const LotteryStudioPanel: React.FC = () => {
     let cancelled = false;
     setGeneratingQr(true);
 
+    const makeQr = async (text: string) => {
+      if (!text) return '';
+      try {
+        return await QRCode.toDataURL(text, {
+          width: 240,
+          margin: 1,
+          errorCorrectionLevel: 'M',
+          color: { dark: '#0f172a', light: '#ffffff' }
+        });
+      } catch {
+        return '';
+      }
+    };
+
     (async () => {
-      const nextMap: Record<string, string> = {};
+      const nextMap: Record<string, { telegram?: string; bale?: string; chooser?: string }> = {};
       for (const item of printableCodes) {
-        const targetText = resolveCodeQrUrl(item);
-        try {
-          nextMap[item.id] = await QRCode.toDataURL(targetText, {
-            width: 240,
-            margin: 1,
-            errorCorrectionLevel: 'M',
-            color: { dark: '#0f172a', light: '#ffffff' }
-          });
-        } catch {
-          nextMap[item.id] = '';
-        }
+        const tgUrl = resolveCodeTelegramUrl(item);
+        const baleUrl = resolveCodeBaleUrl(item);
+        const chooserUrl = resolveCodeChooserUrl(item);
+
+        const [tgQr, baleQr, chooserQr] = await Promise.all([
+          (qrTargetOverride === 'both' || qrTargetOverride === 'telegram') && tgUrl ? makeQr(tgUrl) : Promise.resolve(''),
+          (qrTargetOverride === 'both' || qrTargetOverride === 'bale') && baleUrl ? makeQr(baleUrl) : Promise.resolve(''),
+          qrTargetOverride === 'chooser' || (!tgUrl && !baleUrl) ? makeQr(chooserUrl || item.code) : Promise.resolve('')
+        ]);
+
+        nextMap[item.id] = {
+          telegram: tgQr,
+          bale: baleQr,
+          chooser: chooserQr
+        };
       }
       if (!cancelled) {
-        setQrMap(nextMap);
+        setQrPairMap(nextMap);
         setGeneratingQr(false);
       }
     })();
@@ -223,7 +273,7 @@ export const LotteryStudioPanel: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [studioTab, printableCodes, qrTargetOverride]);
+  }, [studioTab, printableCodes, qrTargetOverride, botLinks.tgHandle, botLinks.baleHandle, botLinks.webChoiceUrl]);
 
   const printablePages = useMemo(() => {
     const perPage = printFormat === 'a4_cards' ? 8 : 12;
@@ -356,8 +406,9 @@ export const LotteryStudioPanel: React.FC = () => {
       'پلتفرم': c.platform === 'telegram' ? 'تلگرام' : c.platform === 'bale' ? 'بله' : '-',
       'شماره حواله / سری': c.permitNumber || '-',
       'یادداشت سری چاپ': c.batchNote || '-',
-      'لینک مستقیم تلگرام': c.telegramUrl || '',
-      'لینک مستقیم بله': c.baleUrl || ''
+      'لینک مستقیم بله': resolveCodeBaleUrl(c),
+      'لینک مستقیم تلگرام': resolveCodeTelegramUrl(c),
+      'لینک صفحه انتخاب (وب)': resolveCodeChooserUrl(c)
     }));
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb = XLSX.utils.book_new();
@@ -369,7 +420,14 @@ export const LotteryStudioPanel: React.FC = () => {
     window.print();
   };
 
-  const hasAnyBotHandle = Boolean(botLinks.tgHandle || botLinks.baleHandle);
+  const missingBots: string[] = [];
+  if (!botLinks.baleHandle) missingBots.push('بله');
+  if (!botLinks.tgHandle) missingBots.push('تلگرام');
+  const hasBothBotHandles = missingBots.length === 0;
+  const campaignBaleBaseUrl = botLinks.baleBaseUrl || (botLinks.baleHandle ? `https://ble.ir/${botLinks.baleHandle}` : '');
+  const campaignTelegramBaseUrl = botLinks.telegramBaseUrl || (botLinks.tgHandle ? `https://t.me/${botLinks.tgHandle}` : '');
+  const campaignWebChoiceUrl =
+    botLinks.webChoiceUrl || `${typeof window !== 'undefined' ? window.location.origin : 'https://dlkam.ir'}/#lottery`;
 
   return (
     <div className="space-y-4 sm:space-y-5 animate-fade-in" dir="rtl">
@@ -392,12 +450,12 @@ export const LotteryStudioPanel: React.FC = () => {
         </div>
       )}
 
-      {/* Bot Config Warning Banner if no bot username found */}
-      {!loadingCampaigns && !hasAnyBotHandle && (
+      {/* Bot Config Warning Banner if Telegram or Bale bot username is missing */}
+      {!loadingCampaigns && !hasBothBotHandles && (
         <div className="no-print p-3.5 rounded-2xl border border-amber-300 dark:border-amber-700/60 bg-amber-50 dark:bg-amber-950/30 text-amber-900 dark:text-amber-200 text-xs font-bold flex items-start gap-2.5">
           <AlertTriangle size={18} className="shrink-0 text-amber-600 mt-0.5" />
           <div>
-            نام کاربری ربات تلگرام یا بله در تنظیمات سامانه ثبت نشده است. برای اینکه QR کدها مستقیماً لینک ربات را باز کنند، در بخش «تنظیمات سیستم» آیدی یا لینک ربات مشتریان را ذخیره کنید.
+            آیدی ربات <b>{missingBots.join(' و ')}</b> در تنظیمات سامانه ثبت نشده است. برای اینکه لینک مستقیم و QR هر دو پیام‌رسان بله و تلگرام کنار هم نمایش داده شود، در بخش «تنظیمات سیستم ← لینک ربات‌های خروج مشتری» آیدی یا لینک هر دو ربات را ذخیره کنید.
           </div>
         </div>
       )}
@@ -496,17 +554,106 @@ export const LotteryStudioPanel: React.FC = () => {
               </div>
 
               {selectedCampaign && (
-                <div className="flex items-center gap-2 text-[11px] text-gray-500 dark:text-gray-400 flex-wrap">
-                  {botLinks.telegramAddress && (
-                    <span className="px-2.5 py-1 rounded-lg bg-sky-50 dark:bg-sky-950/40 text-sky-700 dark:text-sky-300 font-mono font-bold" dir="ltr">
-                      TG: {botLinks.telegramAddress}
-                    </span>
-                  )}
-                  {botLinks.baleAddress && (
-                    <span className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 font-mono font-bold" dir="ltr">
-                      Bale: {botLinks.baleAddress}
-                    </span>
-                  )}
+                <div className="w-full grid grid-cols-1 md:grid-cols-3 gap-2 pt-1">
+                  {/* Bale Link Box */}
+                  <div className="p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-800/60 bg-emerald-50/70 dark:bg-emerald-950/30 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-black text-emerald-800 dark:text-emerald-300 flex items-center gap-1">
+                        <MessageSquare size={12} />
+                        <span>لینک ربات بله (ثبت کد)</span>
+                      </div>
+                      <div className="text-[11px] font-mono font-bold text-emerald-950 dark:text-emerald-100 truncate mt-0.5" dir="ltr">
+                        {campaignBaleBaseUrl || 'در تنظیمات ثبت نشده'}
+                      </div>
+                    </div>
+                    {campaignBaleBaseUrl && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleCopy('header_bale', botLinks.baleUrl || campaignBaleBaseUrl)}
+                          title="کپی لینک ربات بله"
+                          className="p-2 rounded-lg bg-white dark:bg-gray-900 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 cursor-pointer"
+                        >
+                          {copiedId === 'header_bale' ? <Check size={13} /> : <Copy size={13} />}
+                        </button>
+                        <a
+                          href={botLinks.baleUrl || campaignBaleBaseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="باز کردن ربات بله"
+                          className="p-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white"
+                        >
+                          <ExternalLink size={13} />
+                        </a>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Telegram Link Box */}
+                  <div className="p-2.5 rounded-xl border border-sky-200 dark:border-sky-800/60 bg-sky-50/70 dark:bg-sky-950/30 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-black text-sky-800 dark:text-sky-300 flex items-center gap-1">
+                        <Send size={12} />
+                        <span>لینک ربات تلگرام (ثبت کد)</span>
+                      </div>
+                      <div className="text-[11px] font-mono font-bold text-sky-950 dark:text-sky-100 truncate mt-0.5" dir="ltr">
+                        {campaignTelegramBaseUrl || 'در تنظیمات ثبت نشده'}
+                      </div>
+                    </div>
+                    {campaignTelegramBaseUrl && (
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => handleCopy('header_tg', botLinks.telegramUrl || campaignTelegramBaseUrl)}
+                          title="کپی لینک ربات تلگرام"
+                          className="p-2 rounded-lg bg-white dark:bg-gray-900 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 hover:bg-sky-100 cursor-pointer"
+                        >
+                          {copiedId === 'header_tg' ? <Check size={13} /> : <Copy size={13} />}
+                        </button>
+                        <a
+                          href={botLinks.telegramUrl || campaignTelegramBaseUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="باز کردن ربات تلگرام"
+                          className="p-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white"
+                        >
+                          <ExternalLink size={13} />
+                        </a>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Universal Choice Page Box */}
+                  <div className="p-2.5 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/70 dark:bg-amber-950/30 flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[10px] font-black text-amber-800 dark:text-amber-300 flex items-center gap-1">
+                        <Globe size={12} />
+                        <span>صفحه انتخاب بله یا تلگرام (وب)</span>
+                      </div>
+                      <div className="text-[11px] font-mono font-bold text-amber-950 dark:text-amber-100 truncate mt-0.5" dir="ltr">
+                        {campaignWebChoiceUrl}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleCopy('header_web', campaignWebChoiceUrl)}
+                        title="کپی لینک صفحه انتخاب بله و تلگرام"
+                        className="p-2 rounded-lg bg-white dark:bg-gray-900 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 hover:bg-amber-100 cursor-pointer"
+                      >
+                        {copiedId === 'header_web' ? <Check size={13} /> : <Copy size={13} />}
+                      </button>
+                      <a
+                        href={campaignWebChoiceUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="مشاهده صفحه انتخاب بله و تلگرام"
+                        className="p-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white"
+                      >
+                        <ExternalLink size={13} />
+                      </a>
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -690,7 +837,11 @@ export const LotteryStudioPanel: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {filteredCodes.slice(0, 150).map(item => (
+                    {filteredCodes.slice(0, 150).map(item => {
+                      const tgUrl = resolveCodeTelegramUrl(item);
+                      const baleUrl = resolveCodeBaleUrl(item);
+                      const chooserUrl = resolveCodeChooserUrl(item);
+                      return (
                       <tr key={item.id} className="hover:bg-gray-50/70 dark:hover:bg-gray-800/30">
                         <td className="p-3 font-mono font-black text-gray-900 dark:text-white tabular-nums" dir="ltr">
                           {item.code}
@@ -723,29 +874,62 @@ export const LotteryStudioPanel: React.FC = () => {
                           {item.permitNumber || item.batchNote || '-'}
                         </td>
                         <td className="p-3">
-                          <div className="flex items-center justify-center gap-1.5">
+                          <div className="flex items-center justify-center gap-1 flex-wrap">
+                            {baleUrl && (
+                              <button
+                                type="button"
+                                onClick={() => handleCopy(`${item.id}_bale`, baleUrl)}
+                                title={`کپی لینک بله: ${baleUrl}`}
+                                className="px-2 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                              >
+                                {copiedId === `${item.id}_bale` ? <Check size={12} /> : <MessageSquare size={12} />}
+                                <span>بله</span>
+                              </button>
+                            )}
+                            {tgUrl && (
+                              <button
+                                type="button"
+                                onClick={() => handleCopy(`${item.id}_tg`, tgUrl)}
+                                title={`کپی لینک تلگرام: ${tgUrl}`}
+                                className="px-2 py-1.5 rounded-lg bg-sky-50 dark:bg-sky-950/40 hover:bg-sky-100 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
+                              >
+                                {copiedId === `${item.id}_tg` ? <Check size={12} /> : <Send size={12} />}
+                                <span>تلگرام</span>
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => handleCopy(item.id, resolveCodeQrUrl(item))}
-                              title="کپی لینک مستقیم کد در ربات"
-                              className="p-2 rounded-lg bg-gray-100 dark:bg-gray-800 hover:bg-blue-50 text-gray-700 dark:text-gray-300 cursor-pointer"
+                              onClick={() => handleCopy(`${item.id}_dual`, formatDualShareText(item))}
+                              title="کپی پیام شامل هر دو لینک بله و تلگرام"
+                              className="px-2 py-1.5 rounded-lg bg-gray-100 dark:bg-gray-800 hover:bg-amber-50 text-gray-700 dark:text-gray-200 border border-gray-200 dark:border-gray-700 text-[11px] font-bold flex items-center gap-1 cursor-pointer"
                             >
-                              {copiedId === item.id ? <Check size={14} className="text-emerald-600" /> : <Copy size={14} />}
+                              {copiedId === `${item.id}_dual` ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                              <span>هر دو</span>
                             </button>
+                            <a
+                              href={chooserUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              title="باز کردن صفحه انتخاب بله یا تلگرام برای این کد"
+                              className="p-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
+                            >
+                              <ExternalLink size={12} />
+                            </a>
                             {item.status === 'unused' && (
                               <button
                                 type="button"
                                 onClick={() => handleVoidCode(item.id)}
                                 title="ابطال کد"
-                                className="p-2 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 cursor-pointer"
+                                className="p-1.5 rounded-lg bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-rose-600 cursor-pointer"
                               >
-                                <Ban size={14} />
+                                <Ban size={13} />
                               </button>
                             )}
                           </div>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                     {filteredCodes.length === 0 && (
                       <tr>
                         <td colSpan={7} className="p-8 text-center text-gray-400 font-bold">
@@ -759,7 +943,11 @@ export const LotteryStudioPanel: React.FC = () => {
 
               {/* Mobile & Android Card List */}
               <div className="md:hidden space-y-2.5">
-                {filteredCodes.slice(0, 80).map(item => (
+                {filteredCodes.slice(0, 80).map(item => {
+                  const tgUrl = resolveCodeTelegramUrl(item);
+                  const baleUrl = resolveCodeBaleUrl(item);
+                  const chooserUrl = resolveCodeChooserUrl(item);
+                  return (
                   <div
                     key={item.id}
                     className="p-3.5 rounded-2xl border border-gray-200 dark:border-gray-800 bg-gray-50/70 dark:bg-gray-800/40 space-y-2"
@@ -788,20 +976,49 @@ export const LotteryStudioPanel: React.FC = () => {
                       {item.ticketSerial && <div>شانس: <b className="font-mono text-amber-600">{item.ticketSerial}</b></div>}
                       {(item.permitNumber || item.batchNote) && <div>سری: {item.permitNumber || item.batchNote}</div>}
                     </div>
-                    <div className="flex items-center gap-2 pt-1 border-t border-gray-200/70 dark:border-gray-700/60">
+                    <div className="grid grid-cols-2 gap-2 pt-1 border-t border-gray-200/70 dark:border-gray-700/60">
                       <button
                         type="button"
-                        onClick={() => handleCopy(item.id, resolveCodeQrUrl(item))}
-                        className="flex-1 min-h-[40px] px-3 py-1.5 rounded-xl bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-xs font-bold flex items-center justify-center gap-1.5"
+                        disabled={!baleUrl}
+                        onClick={() => baleUrl && handleCopy(`${item.id}_bale`, baleUrl)}
+                        className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-40"
                       >
-                        {copiedId === item.id ? <Check size={14} className="text-emerald-600" /> : <Copy size={14} />}
-                        <span>{copiedId === item.id ? 'لینک کپی شد' : 'کپی لینک ربات'}</span>
+                        {copiedId === `${item.id}_bale` ? <Check size={14} /> : <MessageSquare size={14} />}
+                        <span>{copiedId === `${item.id}_bale` ? 'بله کپی شد' : 'کپی لینک بله'}</span>
                       </button>
+                      <button
+                        type="button"
+                        disabled={!tgUrl}
+                        onClick={() => tgUrl && handleCopy(`${item.id}_tg`, tgUrl)}
+                        className="min-h-[40px] px-2.5 py-1.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 text-sky-700 dark:text-sky-300 text-xs font-bold flex items-center justify-center gap-1.5 disabled:opacity-40"
+                      >
+                        {copiedId === `${item.id}_tg` ? <Check size={14} /> : <Send size={14} />}
+                        <span>{copiedId === `${item.id}_tg` ? 'تلگرام کپی شد' : 'کپی لینک تلگرام'}</span>
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(`${item.id}_dual`, formatDualShareText(item))}
+                        className="flex-1 min-h-[38px] px-3 py-1.5 rounded-xl bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 text-xs font-bold flex items-center justify-center gap-1.5"
+                      >
+                        {copiedId === `${item.id}_dual` ? <Check size={14} className="text-emerald-600" /> : <Copy size={14} />}
+                        <span>{copiedId === `${item.id}_dual` ? 'هر دو لینک کپی شد' : 'کپی هر دو لینک (بله + تلگرام)'}</span>
+                      </button>
+                      <a
+                        href={chooserUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[38px] px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-bold flex items-center gap-1"
+                      >
+                        <ExternalLink size={13} />
+                        <span>مشاهده</span>
+                      </a>
                       {item.status === 'unused' && (
                         <button
                           type="button"
                           onClick={() => handleVoidCode(item.id)}
-                          className="min-h-[40px] px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 text-xs font-bold flex items-center gap-1"
+                          className="min-h-[38px] px-3 py-1.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 text-rose-600 text-xs font-bold flex items-center gap-1"
                         >
                           <Ban size={14} />
                           <span>ابطال</span>
@@ -809,7 +1026,8 @@ export const LotteryStudioPanel: React.FC = () => {
                       )}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
                 {filteredCodes.length === 0 && (
                   <div className="p-6 text-center text-xs text-gray-400 font-bold">کدی یافت نشد.</div>
                 )}
@@ -874,15 +1092,16 @@ export const LotteryStudioPanel: React.FC = () => {
                     </select>
                   </div>
                   <div>
-                    <label className="block text-[11px] font-bold text-gray-500 mb-1">لینک مقصد داخل QR کد</label>
+                    <label className="block text-[11px] font-bold text-gray-500 mb-1">حالت نمایش QR و لینک ربات‌ها</label>
                     <select
                       value={qrTargetOverride}
                       onChange={e => setQrTargetOverride(e.target.value as any)}
                       className="w-full min-h-[40px] px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-bold outline-none"
                     >
-                      <option value="campaign">پیش‌فرض جشنواره</option>
-                      <option value="telegram">ربات تلگرام (?start=lot_CODE)</option>
-                      <option value="bale">ربات بله (?start=lot_CODE)</option>
+                      <option value="both">هر دو QR مجزا کنار هم (بله + تلگرام) — پیشنهادی</option>
+                      <option value="chooser">تک QR صفحه انتخاب بله یا تلگرام (وب)</option>
+                      <option value="bale">فقط QR بله (با نمایش لینک هر دو ربات)</option>
+                      <option value="telegram">فقط QR تلگرام (با نمایش لینک هر دو ربات)</option>
                     </select>
                   </div>
                   <div className="flex items-end">
@@ -917,13 +1136,30 @@ export const LotteryStudioPanel: React.FC = () => {
                       {printFormat === 'a4_cards' ? (
                         /* A4 2x4 Cut-out Cards Grid */
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                          {pageCodes.map(item => (
+                          {pageCodes.map(item => {
+                            const pair = qrPairMap[item.id] || {};
+                            const tgLink = resolveCodeTelegramUrl(item);
+                            const baleLink = resolveCodeBaleUrl(item);
+                            const showBothQrs = qrTargetOverride === 'both' && (pair.bale || pair.telegram);
+                            const singleQr =
+                              qrTargetOverride === 'bale'
+                                ? pair.bale
+                                : qrTargetOverride === 'telegram'
+                                ? pair.telegram
+                                : pair.chooser || pair.telegram || pair.bale;
+                            const singleQrLabel =
+                              qrTargetOverride === 'bale'
+                                ? 'بله'
+                                : qrTargetOverride === 'telegram'
+                                ? 'تلگرام'
+                                : 'بله / تلگرام';
+                            return (
                             <div
                               key={item.id}
-                              className="lottery-card-item border-2 border-dashed border-slate-400 rounded-xl p-3 bg-white flex flex-col justify-between gap-2.5"
+                              className="lottery-card-item border-2 border-dashed border-slate-400 rounded-xl p-2.5 bg-white flex flex-col justify-between gap-2"
                               style={{ minHeight: '62mm' }}
                             >
-                              <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-2">
+                              <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-1.5">
                                 <div className="min-w-0">
                                   <div className="text-xs font-black text-slate-900 truncate">
                                     جشنواره قرعه‌کشی مشتریان لپان بافت
@@ -937,83 +1173,143 @@ export const LotteryStudioPanel: React.FC = () => {
                                 </span>
                               </div>
 
-                              <div className="flex items-center gap-3">
-                                {/* QR Code Box */}
-                                <div className="w-[88px] h-[88px] shrink-0 rounded-lg border border-slate-300 p-1 bg-white flex items-center justify-center">
-                                  {qrMap[item.id] ? (
-                                    <img src={qrMap[item.id]} alt={item.code} className="w-full h-full object-contain" />
-                                  ) : (
-                                    <QrCode size={42} className="text-slate-400" />
-                                  )}
-                                </div>
+                              <div className="flex items-center gap-2.5">
+                                {/* QR Box(es): Dual side-by-side when both enabled */}
+                                {showBothQrs ? (
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {pair.bale && (
+                                      <div className="w-[66px] rounded-lg border-2 border-emerald-500 p-1 bg-white flex flex-col items-center justify-center">
+                                        <img src={pair.bale} alt={`بله ${item.code}`} className="w-[56px] h-[56px] object-contain" />
+                                        <span className="mt-0.5 text-[9px] font-black text-emerald-800 leading-none">بله</span>
+                                      </div>
+                                    )}
+                                    {pair.telegram && (
+                                      <div className="w-[66px] rounded-lg border-2 border-sky-500 p-1 bg-white flex flex-col items-center justify-center">
+                                        <img src={pair.telegram} alt={`تلگرام ${item.code}`} className="w-[56px] h-[56px] object-contain" />
+                                        <span className="mt-0.5 text-[9px] font-black text-sky-800 leading-none">تلگرام</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="w-[82px] shrink-0 rounded-lg border border-slate-300 p-1 bg-white flex flex-col items-center justify-center">
+                                    {singleQr ? (
+                                      <img src={singleQr} alt={item.code} className="w-[70px] h-[70px] object-contain" />
+                                    ) : (
+                                      <QrCode size={40} className="text-slate-400" />
+                                    )}
+                                    <span className="mt-0.5 text-[8.5px] font-black text-slate-700 leading-none">{singleQrLabel}</span>
+                                  </div>
+                                )}
 
                                 <div className="flex-1 min-w-0 space-y-1.5">
-                                  <div className="px-2.5 py-1.5 rounded-lg bg-slate-100 border border-slate-300 text-center">
-                                    <div className="text-[9px] text-slate-500 font-bold">کد اختصاصی قرعه‌کشی</div>
-                                    <div className="font-mono text-sm sm:text-base font-black text-slate-950 tracking-wider tabular-nums" dir="ltr">
+                                  <div className="px-2 py-1 rounded-lg bg-slate-100 border border-slate-300 text-center">
+                                    <div className="text-[8.5px] text-slate-500 font-bold">کد اختصاصی قرعه‌کشی</div>
+                                    <div className="font-mono text-sm font-black text-slate-950 tracking-wider tabular-nums" dir="ltr">
                                       {item.code}
                                     </div>
                                   </div>
 
-                                  <div className="text-[9.5px] text-slate-700 leading-relaxed space-y-0.5">
-                                    <div>۱. اسکن QR یا ورود به ربات تلگرام / بله</div>
-                                    <div>۲. تکمیل نظرسنجی کوتاه رضایت مشتری</div>
+                                  <div className="text-[9px] text-slate-700 leading-relaxed space-y-0.5">
+                                    <div>۱. به دلخواه با <b>بله</b> یا <b>تلگرام</b> اسکن کنید</div>
+                                    <div>۲. نظرسنجی کوتاه رضایت مشتری را تکمیل کنید</div>
                                     <div>۳. ثبت خودکار کد و دریافت شماره شانس</div>
                                   </div>
                                 </div>
                               </div>
 
-                              <div className="border-t border-slate-200 pt-1.5 flex flex-wrap items-center justify-between gap-1 text-[9px] text-slate-600 font-mono" dir="ltr">
-                                {botLinks.telegramAddress && <span>t.me/{botLinks.tgHandle} ({botLinks.telegramAddress})</span>}
-                                {botLinks.baleAddress && <span>ble.ir/{botLinks.baleHandle} ({botLinks.baleAddress})</span>}
-                                {!botLinks.telegramAddress && !botLinks.baleAddress && <span>ربات رسمی فروش و مشتریان</span>}
+                              <div className="border-t border-slate-200 pt-1.5 flex flex-col gap-0.5 text-[8.5px] text-slate-700 font-mono" dir="ltr">
+                                {baleLink && (
+                                  <div className="flex items-center justify-between gap-1 truncate">
+                                    <span className="font-sans font-bold text-emerald-800 shrink-0" dir="rtl">بله:</span>
+                                    <span className="truncate">{baleLink}</span>
+                                  </div>
+                                )}
+                                {tgLink && (
+                                  <div className="flex items-center justify-between gap-1 truncate">
+                                    <span className="font-sans font-bold text-sky-800 shrink-0" dir="rtl">تلگرام:</span>
+                                    <span className="truncate">{tgLink}</span>
+                                  </div>
+                                )}
+                                {!baleLink && !tgLink && (
+                                  <div className="text-center font-sans">{resolveCodeChooserUrl(item)}</div>
+                                )}
                               </div>
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       ) : (
                         /* Carton Stickers 3x4 Compact Label Grid */
                         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                          {pageCodes.map(item => (
+                          {pageCodes.map(item => {
+                            const pair = qrPairMap[item.id] || {};
+                            const tgAddress = botLinks.tgHandle ? `t.me/${botLinks.tgHandle}` : '';
+                            const baleAddress = botLinks.baleHandle ? `ble.ir/${botLinks.baleHandle}` : '';
+                            const showBothQrs = qrTargetOverride === 'both' && (pair.bale || pair.telegram);
+                            const singleQr =
+                              qrTargetOverride === 'bale'
+                                ? pair.bale
+                                : qrTargetOverride === 'telegram'
+                                ? pair.telegram
+                                : pair.chooser || pair.telegram || pair.bale;
+                            return (
                             <div
                               key={item.id}
-                              className="lottery-card-item border border-slate-800 rounded-lg p-2.5 bg-white flex flex-col justify-between gap-2"
+                              className="lottery-card-item border border-slate-800 rounded-lg p-2 bg-white flex flex-col justify-between gap-1.5"
                               style={{ minHeight: '48mm' }}
                             >
                               <div className="flex items-center justify-between gap-1 border-b border-slate-200 pb-1">
                                 <span className="text-[10px] font-black text-slate-900 truncate">
                                   قرعه‌کشی لپان بافت
                                 </span>
-                                <span className="text-[8.5px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 shrink-0">
-                                  اسکن و شرکت در قرعه
+                                <span className="text-[8px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 shrink-0">
+                                  انتخاب دلخواه بله یا تلگرام
                                 </span>
                               </div>
 
-                              <div className="flex items-center gap-2">
-                                <div className="w-[70px] h-[70px] shrink-0 border border-slate-300 rounded p-0.5 bg-white flex items-center justify-center">
-                                  {qrMap[item.id] ? (
-                                    <img src={qrMap[item.id]} alt={item.code} className="w-full h-full object-contain" />
-                                  ) : (
-                                    <QrCode size={32} className="text-slate-400" />
-                                  )}
-                                </div>
+                              <div className="flex items-center gap-1.5">
+                                {showBothQrs ? (
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    {pair.bale && (
+                                      <div className="w-[54px] border border-emerald-500 rounded p-0.5 bg-white flex flex-col items-center">
+                                        <img src={pair.bale} alt={`بله ${item.code}`} className="w-[48px] h-[48px] object-contain" />
+                                        <span className="text-[7.5px] font-black text-emerald-800 leading-none mt-0.5">بله</span>
+                                      </div>
+                                    )}
+                                    {pair.telegram && (
+                                      <div className="w-[54px] border border-sky-500 rounded p-0.5 bg-white flex flex-col items-center">
+                                        <img src={pair.telegram} alt={`تلگرام ${item.code}`} className="w-[48px] h-[48px] object-contain" />
+                                        <span className="text-[7.5px] font-black text-sky-800 leading-none mt-0.5">تلگرام</span>
+                                      </div>
+                                    )}
+                                  </div>
+                                ) : (
+                                  <div className="w-[64px] h-[64px] shrink-0 border border-slate-300 rounded p-0.5 bg-white flex items-center justify-center">
+                                    {singleQr ? (
+                                      <img src={singleQr} alt={item.code} className="w-full h-full object-contain" />
+                                    ) : (
+                                      <QrCode size={30} className="text-slate-400" />
+                                    )}
+                                  </div>
+                                )}
                                 <div className="flex-1 min-w-0 space-y-1">
-                                  <div className="bg-slate-900 text-white rounded px-1.5 py-1 text-center font-mono text-xs font-black tracking-wide tabular-nums" dir="ltr">
+                                  <div className="bg-slate-900 text-white rounded px-1 py-1 text-center font-mono text-[11px] font-black tracking-wide tabular-nums" dir="ltr">
                                     {item.code}
                                   </div>
-                                  <div className="text-[8.5px] text-slate-700 leading-snug">
-                                    کد را در ربات با تکمیل نظرسنجی ثبت کنید و شانس جایزه بگیرید.
+                                  <div className="text-[8px] text-slate-700 leading-snug">
+                                    با بله یا تلگرام اسکن کنید و پس از نظرسنجی کد را ثبت نمایید.
                                   </div>
                                 </div>
                               </div>
 
-                              <div className="text-[8.5px] font-mono text-slate-600 truncate border-t border-slate-200 pt-1 text-center" dir="ltr">
-                                {botLinks.telegramAddress ? `TG: ${botLinks.telegramAddress}` : ''}
-                                {botLinks.telegramAddress && botLinks.baleAddress ? ' | ' : ''}
-                                {botLinks.baleAddress ? `Bale: ${botLinks.baleAddress}` : ''}
+                              <div className="text-[8px] font-mono text-slate-700 border-t border-slate-200 pt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5" dir="ltr">
+                                {baleAddress && <span className="text-emerald-800 font-bold">Bale: {baleAddress}</span>}
+                                {tgAddress && <span className="text-sky-800 font-bold">TG: {tgAddress}</span>}
+                                {!baleAddress && !tgAddress && <span className="truncate">{resolveCodeChooserUrl(item)}</span>}
                               </div>
                             </div>
-                          ))}
+                            );
+                          })}
                         </div>
                       )}
                     </div>

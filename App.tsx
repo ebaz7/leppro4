@@ -44,6 +44,7 @@ const DigitalCardModule = lazy(() => import('./components/DigitalCardModule').th
 const IndustrialAccountingErpModule = lazy(() => import('./components/IndustrialAccountingErpModule').then(m => ({ default: m.IndustrialAccountingErpModule })));
 const PublicBioPage = lazy(() => import('./components/PublicBioPage').then(m => ({ default: m.PublicBioPage })));
 const PublicCustomerSurveyPage = lazy(() => import('./components/PublicCustomerSurveyPage').then(m => ({ default: m.PublicCustomerSurveyPage })));
+const PublicLotteryChoicePage = lazy(() => import('./components/PublicLotteryChoicePage').then(m => ({ default: m.PublicLotteryChoicePage })));
 import { AppNavItem, getAppNavItems, getSidebarLabel } from './utils/navigationItems';
 import { getOrders, getSettings, getMessages, saveSettings, getSystemAnnouncements, getGroups, getTaskGroups, getTasks, getBioLinkConfig } from './services/storageService'; 
 import { getCurrentUser, getUsers, getRolePermissions, logout as authLogout, setLogoutReason, touchWebActivity, WEB_LAST_ACTIVITY_KEY, WEB_IDLE_LIMIT_MS } from './services/authService';
@@ -185,9 +186,26 @@ function App() {
     }
   };
 
+  const checkIsPublicLotteryRoute = (): boolean => {
+    try {
+      const rawHash = (window.location.hash || '').toLowerCase();
+      const rawPath = (window.location.pathname || '').toLowerCase();
+      const rawSearch = (window.location.search || '').toLowerCase();
+      return (
+        rawHash.startsWith('#lottery') ||
+        rawHash.startsWith('#/lottery') ||
+        rawPath.startsWith('/lottery') ||
+        rawSearch.includes('lottery=')
+      );
+    } catch {
+      return false;
+    }
+  };
+
   // Public Bio / QR Code Card Public Page View State
   const [isPublicBioView, setIsPublicBioView] = useState<boolean>(() => checkIsPublicBioRoute());
   const [isPublicSurveyView, setIsPublicSurveyView] = useState<boolean>(() => checkIsPublicSurveyRoute());
+  const [isPublicLotteryView, setIsPublicLotteryView] = useState<boolean>(() => checkIsPublicLotteryRoute());
   const [publicBioConfig, setPublicBioConfig] = useState<BioLinkConfig | null>(null);
 
   const activeTabRef = useRef(activeTab);
@@ -1156,6 +1174,8 @@ function App() {
       setIsPublicBioView(stillPublic);
       const stillSurvey = checkIsPublicSurveyRoute();
       setIsPublicSurveyView(stillSurvey);
+      const stillLottery = checkIsPublicLotteryRoute();
+      setIsPublicLotteryView(stillLottery);
       if (stillPublic) {
         getBioLinkConfig().then(cfg => {
           if (cfg) setPublicBioConfig(cfg);
@@ -1166,7 +1186,7 @@ function App() {
     window.addEventListener('popstate', handleRouteCheck);
     window.addEventListener('hashchange', handleRouteCheck);
 
-    if (isNative || isPublic) {
+    if (isNative || isPublic || isPublicSurveyView || isPublicLotteryView) {
       return () => {
         window.removeEventListener('popstate', handleRouteCheck);
         window.removeEventListener('hashchange', handleRouteCheck);
@@ -2689,6 +2709,12 @@ function App() {
             <div className="fixed inset-0 z-[99999999] w-full h-full overflow-y-auto overscroll-y-contain bg-slate-950 text-white" style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}>
               <Suspense fallback={<div className="min-h-full flex items-center justify-center p-8 text-slate-300 gap-2"><Loader2 size={20} className="animate-spin text-blue-400" /><span className="text-xs font-bold">در حال بارگذاری نظرسنجی...</span></div>}>
                 <PublicCustomerSurveyPage />
+              </Suspense>
+            </div>
+        ) : isPublicLotteryView ? (
+            <div className="fixed inset-0 z-[99999999] w-full h-full overflow-y-auto overscroll-y-contain bg-slate-950 text-white" style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}>
+              <Suspense fallback={<div className="min-h-full flex items-center justify-center p-8 text-slate-300 gap-2"><Loader2 size={20} className="animate-spin text-amber-400" /><span className="text-xs font-bold">در حال بارگذاری قرعه‌کشی...</span></div>}>
+                <PublicLotteryChoicePage />
               </Suspense>
             </div>
         ) : !currentUser ? (

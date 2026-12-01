@@ -34,12 +34,20 @@ export const maskPhoneLast4 = (phone) => {
 };
 
 export const buildLotteryBotLinks = (settings = {}, code = '') => {
+    const bioBlocks = Array.isArray(settings?.bioConfig?.blocks) ? settings.bioConfig.blocks : [];
+    const findBioBotValue = (iconName, id) => {
+        const match = bioBlocks.find(b => b && (b.iconName === iconName || b.id === id) && b.value);
+        return match ? match.value : '';
+    };
+
     const tgHandle =
         extractBotHandle(settings.customerExitTelegramBotUrl, 't.me') ||
-        extractBotHandle(settings.telegramBotUsername, 't.me');
+        extractBotHandle(settings.telegramBotUsername, 't.me') ||
+        extractBotHandle(findBioBotValue('telegram_bot', 'block_telegram_bot'), 't.me');
     const baleHandle =
         extractBotHandle(settings.customerExitBaleBotUrl, 'ble.ir') ||
-        extractBotHandle(settings.baleBotUsername, 'ble.ir');
+        extractBotHandle(settings.baleBotUsername, 'ble.ir') ||
+        extractBotHandle(findBioBotValue('bale_bot', 'block_bale_bot'), 'ble.ir');
 
     const cleanCode = normalizeLotteryCodeInput(code).replace(/[^A-Z0-9_-]/g, '');
     const payload = cleanCode ? `lot_${cleanCode}` : 'loyalty';
@@ -49,14 +57,22 @@ export const buildLotteryBotLinks = (settings = {}, code = '') => {
     const telegramUrl = telegramBaseUrl ? `${telegramBaseUrl}?start=${encodeURIComponent(payload)}` : '';
     const baleUrl = baleBaseUrl ? `${baleBaseUrl}?start=${encodeURIComponent(payload)}` : '';
 
+    const baseAppUrl = String(settings.appBaseUrl || 'https://dlkam.ir').replace(/\/+$/, '');
+    const webChoiceUrl = cleanCode
+        ? `${baseAppUrl}/#lottery?code=${encodeURIComponent(cleanCode)}`
+        : `${baseAppUrl}/#lottery`;
+
     return {
         tgHandle,
         baleHandle,
         telegramAddress: tgHandle ? `@${tgHandle}` : '',
         baleAddress: baleHandle ? `@${baleHandle}` : '',
+        telegramBaseUrl,
+        baleBaseUrl,
         telegramUrl,
         baleUrl,
-        primaryQrUrl: telegramUrl || baleUrl || ''
+        webChoiceUrl,
+        primaryQrUrl: telegramUrl || baleUrl || webChoiceUrl
     };
 };
 
