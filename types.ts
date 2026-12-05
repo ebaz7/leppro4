@@ -846,6 +846,11 @@ export interface LotteryCampaign {
     description?: string;
     prefix: string;
     drawDateShamsi?: string;
+    drawTime?: string;
+    registrationDeadlineShamsi?: string;
+    registrationDeadlineTime?: string;
+    registrationDeadlineAt?: number | null;
+    isRegistrationExpired?: boolean;
     targetPlatform: 'telegram' | 'bale' | 'both';
     status: 'active' | 'closed' | 'drawn';
     prizes: LotteryPrize[];

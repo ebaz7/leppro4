@@ -3677,5 +3677,83 @@ html.screen-compact-pda .rounded-2xl {
   height: auto;
 }
 
+/* ============================================================================
+   Public Lottery Choice Page (#lottery)
+   Dedicated full-viewport scroll container + isolation from internal ERP themes
+   ============================================================================ */
+.public-lottery-scroll-view {
+  position: fixed !important;
+  inset: 0 !important;
+  z-index: 99999999 !important;
+  width: 100% !important;
+  height: 100% !important;
+  height: var(--app-vh, 100dvh) !important;
+  max-height: none !important;
+  overflow-y: auto !important;
+  overflow-x: hidden !important;
+  -webkit-overflow-scrolling: touch !important;
+  touch-action: pan-y pinch-zoom !important;
+  overscroll-behavior-y: contain !important;
+  background-color: #060b16 !important;
+  color: #f1f5f9 !important;
+  outline: none !important;
+  scrollbar-width: thin !important;
+  scrollbar-color: rgba(245, 158, 11, 0.55) rgba(15, 23, 42, 0.85) !important;
+}
 
+@media (min-width: 769px) and (pointer: fine) {
+  .public-lottery-scroll-view::-webkit-scrollbar {
+    width: 9px !important;
+  }
+  .public-lottery-scroll-view::-webkit-scrollbar-track {
+    background: rgba(15, 23, 42, 0.9) !important;
+  }
+  .public-lottery-scroll-view::-webkit-scrollbar-thumb {
+    background: rgba(245, 158, 11, 0.5) !important;
+    border-radius: 9999px !important;
+    border: 2px solid rgba(15, 23, 42, 0.9) !important;
+    background-clip: padding-box !important;
+  }
+  .public-lottery-scroll-view::-webkit-scrollbar-thumb:hover {
+    background: rgba(245, 158, 11, 0.8) !important;
+  }
+}
 
+.public-lottery-page {
+  min-height: 100% !important;
+  height: auto !important;
+  overflow: visible !important;
+  touch-action: pan-y pinch-zoom !important;
+}
+
+.public-lottery-page h1,
+.public-lottery-page h2,
+.public-lottery-page h3,
+.public-lottery-page h4,
+.public-lottery-page h5,
+.public-lottery-page h6 {
+  color: inherit !important;
+  font-weight: inherit;
+  text-shadow: none !important;
+}
+
+.public-lottery-page input.lottery-code-input[type="text"] {
+  background-color: #070d1b !important;
+  border: 1.5px solid rgba(148, 163, 184, 0.3) !important;
+  color: #f8fafc !important;
+  border-radius: 14px !important;
+  backdrop-filter: none !important;
+}
+
+.public-lottery-page input.lottery-code-input[type="text"]::placeholder {
+  color: #64748b !important;
+  opacity: 1 !important;
+  font-weight: 500 !important;
+}
+
+.public-lottery-page input.lottery-code-input[type="text"]:focus {
+  background-color: #091122 !important;
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22) !important;
+  outline: none !important;
+}

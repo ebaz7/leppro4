@@ -542,13 +542,16 @@ export const AccountingReviewModal: React.FC<Props> = ({
         );
         const selectedCompObj = companiesList.find(c => c.id === editCompanyId);
 
+        const cleanReceiptNo = normalizeToAsciiDigits(editReceiptNo).trim();
+        const cleanPoshtNomreh = normalizeToAsciiDigits(editPoshtNomreh).trim();
+
         return {
-            receiptNo: editReceiptNo.trim(),
+            receiptNo: cleanReceiptNo,
             companyId: editCompanyId || receipt.companyId || '',
             companyName: selectedCompObj?.name || receipt.companyName || '',
             personCode: finalPersonCode,
             personName: finalPersonName,
-            poshtNomreh: editPoshtNomreh,
+            poshtNomreh: cleanPoshtNomreh || cleanReceiptNo,
             cashboxCode: editCashboxCode,
             docDate: editDocDateShamsi.trim(),
             docDateShamsi: editDocDateShamsi.trim(),
@@ -563,7 +566,7 @@ export const AccountingReviewModal: React.FC<Props> = ({
                 bankName: ch.bankName,
                 inNameOf: ch.inNameOf || finalPersonName,
                 accountNo: ch.accountNo || '',
-                poshtNomreh: editPoshtNomreh,
+                poshtNomreh: cleanPoshtNomreh || cleanReceiptNo,
                 rowSeq: idx + 1,
                 description: ch.description,
                 registrationType: ch.registrationType || '',

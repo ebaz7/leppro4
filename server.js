@@ -3022,7 +3022,10 @@ app.post(['/api/sayan/cheque-receipts/:id/update-receipt-no', '/api/sayan/cheque
             return res.status(400).json({ success: false, error: 'شماره رسید جدید الزامی است.' });
         }
         const currentUser = { id: ctx.actor.id, username: ctx.actor.username, name: ctx.actor.fullName, role: ctx.actor.role };
-        const updated = await sayanChequeService.updateReceiptNumber(receiptId, newReceiptNo, currentUser);
+        const updated = await sayanChequeService.updateReceiptNumber(receiptId, newReceiptNo, currentUser, {
+            poshtNomreh: req.body?.poshtNomreh,
+            syncPoshtNomreh: req.body?.syncPoshtNomreh
+        });
         res.json({ success: true, receipt: updated, message: 'شماره رسید با موفقیت به‌روزرسانی شد.' });
     } catch (err) {
         console.error("Error updating receipt number:", err);
@@ -19632,8 +19635,11 @@ app.get('/api/crm/lottery/campaigns', (req, res) => {
         const campaigns = (db.lotteryCampaigns || []).map(c => {
             const codes = (db.lotteryCodes || []).filter(cd => cd.campaignId === c.id);
             const draws = (db.lotteryDraws || []).filter(dr => dr.campaignId === c.id);
+            const deadlineMs = lotteryService.resolveCampaignDeadlineMs(c);
             return {
                 ...c,
+                registrationDeadlineAt: deadlineMs,
+                isRegistrationExpired: Boolean(deadlineMs && Date.now() > deadlineMs),
                 stats: {
                     totalCodes: codes.length,
                     unusedCount: codes.filter(cd => cd.status === 'unused').length,
@@ -19689,7 +19695,26 @@ app.put('/api/crm/lottery/campaigns/:id', (req, res) => {
             campaign.description = body.description.trim();
         }
         if (typeof body.drawDateShamsi === 'string') {
-            campaign.drawDateShamsi = body.drawDateShamsi.trim();
+            campaign.drawDateShamsi = lotteryService.normalizeShamsiDateInput(body.drawDateShamsi);
+        }
+        if (typeof body.drawTime === 'string') {
+            campaign.drawTime = lotteryService.normalizeTimeInput(body.drawTime);
+        }
+        if (typeof body.registrationDeadlineShamsi === 'string') {
+            campaign.registrationDeadlineShamsi = lotteryService.normalizeShamsiDateInput(body.registrationDeadlineShamsi);
+        }
+        if (typeof body.registrationDeadlineTime === 'string') {
+            const normT = lotteryService.normalizeTimeInput(body.registrationDeadlineTime);
+            campaign.registrationDeadlineTime = campaign.registrationDeadlineShamsi ? (normT || '23:59') : normT;
+        }
+        if (
+            typeof body.registrationDeadlineShamsi === 'string' ||
+            typeof body.registrationDeadlineTime === 'string'
+        ) {
+            campaign.registrationDeadlineAt = lotteryService.computeTehranDeadlineMs(
+                campaign.registrationDeadlineShamsi,
+                campaign.registrationDeadlineTime
+            );
         }
         if (['telegram', 'bale', 'both'].includes(body.targetPlatform)) {
             campaign.targetPlatform = body.targetPlatform;
@@ -19928,12 +19953,18 @@ const handlePublicLotteryLookup = (req, res) => {
             const campaign = codeRecord
                 ? (db.lotteryCampaigns || []).find(cmp => cmp.id === codeRecord.campaignId)
                 : null;
+            const deadlineMs = campaign ? lotteryService.resolveCampaignDeadlineMs(campaign) : null;
             codeInfo = {
                 code: cleanCode,
                 exists: Boolean(codeRecord),
                 status: codeRecord ? codeRecord.status : 'unknown',
                 campaignTitle: campaign?.title || '',
                 drawDateShamsi: campaign?.drawDateShamsi || '',
+                drawTime: campaign?.drawTime || '',
+                registrationDeadlineShamsi: campaign?.registrationDeadlineShamsi || '',
+                registrationDeadlineTime: campaign?.registrationDeadlineTime || '',
+                registrationDeadlineAt: deadlineMs,
+                isExpired: Boolean(deadlineMs && Date.now() > deadlineMs),
                 campaignStatus: campaign?.status || '',
                 prizes: Array.isArray(campaign?.prizes)
                     ? campaign.prizes.map(p => ({ rank: p.rank, title: p.title, winnerCount: p.winnerCount }))
@@ -19942,12 +19973,18 @@ const handlePublicLotteryLookup = (req, res) => {
         } else {
             const activeCampaign = (db.lotteryCampaigns || []).find(cmp => cmp.status === 'active') || (db.lotteryCampaigns || [])[0] || null;
             if (activeCampaign) {
+                const deadlineMs = lotteryService.resolveCampaignDeadlineMs(activeCampaign);
                 codeInfo = {
                     code: '',
                     exists: false,
                     status: 'none',
                     campaignTitle: activeCampaign.title || '',
                     drawDateShamsi: activeCampaign.drawDateShamsi || '',
+                    drawTime: activeCampaign.drawTime || '',
+                    registrationDeadlineShamsi: activeCampaign.registrationDeadlineShamsi || '',
+                    registrationDeadlineTime: activeCampaign.registrationDeadlineTime || '',
+                    registrationDeadlineAt: deadlineMs,
+                    isExpired: Boolean(deadlineMs && Date.now() > deadlineMs),
                     campaignStatus: activeCampaign.status || '',
                     prizes: Array.isArray(activeCampaign.prizes)
                         ? activeCampaign.prizes.map(p => ({ rank: p.rank, title: p.title, winnerCount: p.winnerCount }))

@@ -295,6 +295,12 @@ const startLotteryEntryFlow = async (platform, chatId, userId, rawCode, sendFn, 
     session.data.pendingLotteryCode = codeRecord.code;
     session.data.pendingLotteryCampaignTitle = campaign.title;
 
+    const deadlineStr = [campaign.registrationDeadlineShamsi, campaign.registrationDeadlineTime].filter(Boolean).join(' ساعت ');
+    const drawStr = [campaign.drawDateShamsi, campaign.drawTime].filter(Boolean).join(' ساعت ');
+    const scheduleHint =
+        (deadlineStr ? `\n⏳ *مهلت ثبت کد:* ${deadlineStr}` : '') +
+        (drawStr ? `\n📅 *زمان قرعه‌کشی:* ${drawStr}` : '');
+
     const existingName = String(sub?.fullName || sub?.messengerName || '').trim();
     const existingPhone10 = cleanPhone10(sub?.mobile);
 
@@ -302,7 +308,7 @@ const startLotteryEntryFlow = async (platform, chatId, userId, rawCode, sendFn, 
         session.state = 'GUEST_LOTTERY_REG_NAME';
         return sendFn(
             chatId,
-            `🎟️ *کد قرعه‌کشی \`${codeRecord.code}\` معتبر است!*\n🏆 جشنواره: *${campaign.title}*\n\nبرای ثبت شانس و تکمیل نظرسنجی اجباری، ابتدا *نام و نام خانوادگی (یا نام فروشگاه)* خود را ارسال کنید:`,
+            `🎟️ *کد قرعه‌کشی \`${codeRecord.code}\` معتبر است!*\n🏆 جشنواره: *${campaign.title}*${scheduleHint}\n\nبرای ثبت شانس و تکمیل نظرسنجی اجباری، ابتدا *نام و نام خانوادگی (یا نام فروشگاه)* خود را ارسال کنید:`,
             { reply_markup: { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'GUEST_MAIN' }]] } }
         );
     }
@@ -311,7 +317,7 @@ const startLotteryEntryFlow = async (platform, chatId, userId, rawCode, sendFn, 
         session.state = 'GUEST_LOTTERY_REG_MOBILE';
         return sendFn(
             chatId,
-            `🎟️ *کد قرعه‌کشی \`${codeRecord.code}\` معتبر است!*\n🏆 جشنواره: *${campaign.title}*\n\n📱 لطفاً *شماره موبایل معتبر* خود را وارد کنید (در قرعه‌کشی زنده فقط ۴ رقم آخر نمایش داده می‌شود و در صورت برنده شدن با همین شماره هماهنگی انجام می‌گیرد):`,
+            `🎟️ *کد قرعه‌کشی \`${codeRecord.code}\` معتبر است!*\n🏆 جشنواره: *${campaign.title}*${scheduleHint}\n\n📱 لطفاً *شماره موبایل معتبر* خود را وارد کنید (در قرعه‌کشی زنده فقط ۴ رقم آخر نمایش داده می‌شود و در صورت برنده شدن با همین شماره هماهنگی انجام می‌گیرد):`,
             { reply_markup: { inline_keyboard: [[{ text: '❌ انصراف', callback_data: 'GUEST_MAIN' }]] } }
         );
     }

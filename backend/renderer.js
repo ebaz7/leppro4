@@ -1085,7 +1085,15 @@ export const generatePdfBuffer = async (html, options = {}) => {
       }
     }
 
-    const pageOrientationCss = `<style>@page { size: A4 ${isLandscape ? 'landscape' : 'portrait'}; margin: ${isLandscape ? '6mm 7mm' : '7mm 8mm'}; } table { width: 100% !important; max-width: 100% !important; border-collapse: collapse; }</style>`;
+    const pageOrientationCss = `<style>
+      @page { size: A4 ${isLandscape ? 'landscape' : 'portrait'}; margin: ${isLandscape ? '8mm 7mm 12mm 7mm' : '9mm 8mm 13mm 8mm'}; }
+      html, body { margin: 0 !important; padding: 0 !important; box-sizing: border-box; }
+      table { width: 100% !important; max-width: 100% !important; border-collapse: collapse; }
+      thead { display: table-header-group !important; }
+      tfoot { display: table-footer-group !important; }
+      tr, .no-break, .kpi-grid, .kpi-strip, .statement-summary { break-inside: avoid !important; page-break-inside: avoid !important; }
+      h1, h2, h3, .section-title { break-after: avoid !important; page-break-after: avoid !important; }
+    </style>`;
 
     if (!finalHtml.includes("@font-face") && fontFaceRule) {
       finalHtml = finalHtml.replace(
@@ -1107,7 +1115,16 @@ export const generatePdfBuffer = async (html, options = {}) => {
       timeout: 90000,
     });
 
-    // Auto-fit wide tables so no columns are ever cut off on the left
+    // Ensure embedded web fonts & layout settle before measuring/rendering
+    await page.evaluate(async () => {
+      try {
+        if (document.fonts && document.fonts.ready) {
+          await document.fonts.ready;
+        }
+      } catch (_) {}
+    });
+
+    // Auto-fit wide tables so no columns are ever cut off horizontally
     const autoDetectedWide = await page.evaluate((vw) => {
       const body = document.body;
       const htmlEl = document.documentElement;
@@ -1125,10 +1142,21 @@ export const generatePdfBuffer = async (html, options = {}) => {
       isLandscape = true;
     }
 
-    const { forceOrientation, ...cleanOptions } = options;
+    const { forceOrientation, showPageNumbers = true, ...cleanOptions } = options;
+    const defaultMargin = isLandscape
+      ? { top: "8mm", right: "7mm", bottom: "12mm", left: "7mm" }
+      : { top: "9mm", right: "8mm", bottom: "13mm", left: "8mm" };
+
     const pdfOptions = {
       format: "A4",
       printBackground: true,
+      preferCSSPageSize: false,
+      margin: defaultMargin,
+      displayHeaderFooter: Boolean(showPageNumbers),
+      headerTemplate: showPageNumbers ? "<div></div>" : undefined,
+      footerTemplate: showPageNumbers
+        ? `<div style="width:100%;font-size:8px;color:#64748b;padding:0 9mm;display:flex;justify-content:space-between;align-items:center;direction:rtl;font-family:Tahoma,Arial,sans-serif;border-top:0.5px solid #e2e8f0;padding-top:3px;"><span>گزارش رسمی سامانه یکپارچه مالی سایان ERP • شرکت لپان بافت</span><span>صفحه <span class="pageNumber"></span> از <span class="totalPages"></span></span></div>`
+        : undefined,
       ...cleanOptions,
       landscape: isLandscape,
       timeout: 90000,

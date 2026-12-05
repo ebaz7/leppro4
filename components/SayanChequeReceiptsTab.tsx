@@ -420,8 +420,10 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
 
     const [poshtNomreh, setPoshtNomreh] = useState('');
     const [receiptNoInput, setReceiptNoInput] = useState('');
-    const [editingReceiptNoItem, setEditingReceiptNoItem] = useState<{ id: string; currentNo: string } | null>(null);
+    const [editingReceiptNoItem, setEditingReceiptNoItem] = useState<{ id: string; currentNo: string; currentPoshtNomreh?: string } | null>(null);
     const [tempQuickReceiptNo, setTempQuickReceiptNo] = useState('');
+    const [tempQuickPoshtNomreh, setTempQuickPoshtNomreh] = useState('');
+    const [syncQuickPoshtNomreh, setSyncQuickPoshtNomreh] = useState(true);
     const [savingQuickReceiptNo, setSavingQuickReceiptNo] = useState(false);
     const [targetTotalAmount, setTargetTotalAmount] = useState<number | ''>('');
     const [docDateShamsi, setDocDateShamsi] = useState(getTodayShamsi());
@@ -586,27 +588,43 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         };
     }, [receiptsList, calYear, calMonth]);
 
+    const normalizeClientFiscalYear = (fyInput: any): string => {
+        const clean = normalizeToAsciiDigits(String(fyInput || '4')).replace(/[^\d]/g, '');
+        if (clean === '1405' || clean === '14050' || clean === '14051') return '4';
+        if (clean === '1404') return '3';
+        if (clean === '1406') return '5';
+        if (clean === '1403') return '2';
+        if (clean === '1407') return '6';
+        if (clean.length > 0 && clean.length <= 2) return clean;
+        return '4';
+    };
+
     // Helper to safely extract and validate a receipt / posht-nomreh sequence number
     const extractValidReceiptSequence = (val: any): number | null => {
         if (val === null || val === undefined) return null;
         const s = String(val).trim();
         if (!s) return null;
         if (s.startsWith('SAYAN_') || s.startsWith('RCPT_') || s.startsWith('att_')) return null;
-        const clean = s.replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[^\d]/g, '');
+        const clean = normalizeToAsciiDigits(s).replace(/[^\d]/g, '');
         if (!clean) return null;
         const n = parseInt(clean, 10);
         if (isNaN(n) || n <= 0) return null;
-        // Reject Sayan system archive / header IDs (>= 5000)
-        if (n >= 5000) return null;
-        // Reject Persian solar calendar years (1390 to 1410)
-        if (n >= 1390 && n <= 1410) return null;
+        // Reject only large Sayan internal system archive / header IDs (>= 50000)
+        if (n >= 50000) return null;
         return n;
     };
 
-    // Helper to extract the highest registered receipt sequence number from a list of records
-    const getArchiveLatestSequence = (list: ChequeReceiptRecord[] = receiptsList) => {
+    // Helper to extract the highest registered receipt sequence number strictly within the active fiscal year
+    const getArchiveLatestSequence = (list: ChequeReceiptRecord[] = receiptsList, targetFy: string = fiscalYear) => {
+        const normTargetFy = normalizeClientFiscalYear(targetFy);
         let maxNum = 0;
         for (const r of list) {
+            if (!r || r.status === 'CANCELLED') continue;
+            const recFy = normalizeClientFiscalYear((r as any).fiscalYear || '4');
+            if (recFy !== normTargetFy) continue;
+            if (r.source === 'SAYAN_DB' && !r.receiptNo && String(r.poshtNomreh || '') === String(r.archiveCode || '')) {
+                continue;
+            }
             const candidates = [r.receiptNo, r.poshtNomreh];
             if (Array.isArray(r.cheques)) {
                 for (const ch of r.cheques) {
@@ -620,20 +638,35 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 }
             }
         }
-        return maxNum > 0 ? maxNum : 848;
+        return maxNum;
+    };
+
+    const [manualMetaOverrideNext, setManualMetaOverrideNext] = useState<number | null>(null);
+    const manualMetaOverrideRef = useRef<number | null>(null);
+    const updateManualMetaOverride = (val: number | null) => {
+        manualMetaOverrideRef.current = val;
+        setManualMetaOverrideNext(val);
     };
 
     // Fetch Receipts
     const fetchMetaNumbers = async (overrideList?: ChequeReceiptRecord[]) => {
         const listToCheck = overrideList || receiptsList;
-        const localMax = getArchiveLatestSequence(listToCheck);
+        const localMax = getArchiveLatestSequence(listToCheck, fiscalYear);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts/meta?fiscalYear=${fiscalYear}`);
             const data = await safeParseJson(res);
             if (data.success) {
                 const apiNextRaw = data.nextPoshtNomreh || data.nextReceiptNo || data.nextAppReceiptNo;
                 const apiNext = extractValidReceiptSequence(apiNextRaw);
-                const computedNext = Math.max(apiNext || 0, localMax > 0 ? (localMax + 1) : 849);
+                if (data.manualActive && apiNext) {
+                    updateManualMetaOverride(apiNext);
+                    const nextStr = String(apiNext);
+                    setPoshtNomreh(nextStr);
+                    setReceiptNoInput(nextStr);
+                    return;
+                }
+                updateManualMetaOverride(null);
+                const computedNext = Math.max(apiNext || 0, localMax > 0 ? (localMax + 1) : 1);
                 const nextStr = String(computedNext);
                 setPoshtNomreh(nextStr);
                 setReceiptNoInput(nextStr);
@@ -642,13 +675,14 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
         } catch (err) {
             console.error('Failed to fetch next posht nomreh', err);
         }
-        const fallbackNext = localMax > 0 ? (localMax + 1) : 849;
+        const fallbackNext = manualMetaOverrideRef.current ?? (localMax > 0 ? (localMax + 1) : 1);
         setPoshtNomreh(String(fallbackNext));
         setReceiptNoInput(String(fallbackNext));
     };
 
-    const handleUpdateQuickReceiptNo = async (receiptId: string, newNo: string) => {
-        const cleanNo = newNo.trim();
+    const handleUpdateQuickReceiptNo = async (receiptId: string, newNo: string, newPosht?: string, syncPosht = true) => {
+        const cleanNo = normalizeToAsciiDigits(newNo).trim();
+        const cleanPosht = normalizeToAsciiDigits(newPosht ?? (syncPosht ? cleanNo : '')).trim();
         if (!cleanNo) {
             setErrorMessage('لطفاً شماره رسید را وارد کنید.');
             return;
@@ -660,6 +694,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     receiptNo: cleanNo,
+                    ...(cleanPosht ? { poshtNomreh: cleanPosht } : {}),
+                    syncPoshtNomreh: syncPosht,
                     currentUser: {
                         id: currentUser?.id,
                         username: currentUser?.username,
@@ -671,9 +707,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             });
             const data = await safeParseJson(res);
             if (data.success && data.receipt) {
-                setReceiptsList(prev => prev.map(r => r.id === receiptId ? data.receipt : r));
+                const updatedList = receiptsList.map(r => r.id === receiptId ? data.receipt : r);
+                setReceiptsList(updatedList);
+                setSelectedDetailReceipt((prev: any) => (prev && prev.id === receiptId ? data.receipt : prev));
                 setEditingReceiptNoItem(null);
-                setSuccessMessage(`شماره رسید با موفقیت به #${toPersianDigits(cleanNo)} تغییر یافت.`);
+                fetchMetaNumbers(updatedList);
+                setSuccessMessage(`شماره رسید با موفقیت به #${toPersianDigits(data.receipt.receiptNo || cleanNo)}${data.receipt.poshtNomreh ? ` (پشت‌نمره: ${toPersianDigits(data.receipt.poshtNomreh)})` : ''} تغییر یافت.`);
                 setTimeout(() => setSuccessMessage(null), 3500);
             } else {
                 setErrorMessage(data.error || 'خطا در ویرایش شماره رسید');
@@ -697,23 +736,38 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     }
                     return data.data;
                 });
-                const maxInList = getArchiveLatestSequence(data.data);
-                if (maxInList > 0) {
+                const maxInList = getArchiveLatestSequence(data.data, fiscalYear);
+                const activeManualOverride = manualMetaOverrideRef.current;
+                if (activeManualOverride) {
+                    const nextStr = String(activeManualOverride);
+                    const activeElId = typeof document !== 'undefined' ? document.activeElement?.id : '';
+                    if (activeElId !== 'input-posht-nomreh' && !poshtNomreh) {
+                        setPoshtNomreh(nextStr);
+                    }
+                    if (activeElId !== 'input-receipt-no' && !receiptNoInput) {
+                        setReceiptNoInput(nextStr);
+                    }
+                } else if (maxInList > 0) {
                     const nextStr = String(maxInList + 1);
-                    setPoshtNomreh(prev => {
-                        const parsedPrev = extractValidReceiptSequence(prev);
-                        if (!prev || !parsedPrev || parsedPrev <= maxInList) {
-                            return nextStr;
-                        }
-                        return prev;
-                    });
-                    setReceiptNoInput(prev => {
-                        const parsedPrev = extractValidReceiptSequence(prev);
-                        if (!prev || !parsedPrev || parsedPrev <= maxInList) {
-                            return nextStr;
-                        }
-                        return prev;
-                    });
+                    const activeElId = typeof document !== 'undefined' ? document.activeElement?.id : '';
+                    if (activeElId !== 'input-posht-nomreh') {
+                        setPoshtNomreh(prev => {
+                            const parsedPrev = extractValidReceiptSequence(prev);
+                            if (!prev || !parsedPrev || parsedPrev <= maxInList) {
+                                return nextStr;
+                            }
+                            return prev;
+                        });
+                    }
+                    if (activeElId !== 'input-receipt-no') {
+                        setReceiptNoInput(prev => {
+                            const parsedPrev = extractValidReceiptSequence(prev);
+                            if (!prev || !parsedPrev || parsedPrev <= maxInList) {
+                                return nextStr;
+                            }
+                            return prev;
+                        });
+                    }
                 }
             }
         } catch (err: any) {
@@ -724,8 +778,9 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
     };
 
     useEffect(() => {
+        updateManualMetaOverride(null);
         fetchReceipts();
-        fetchMetaNumbers();
+        fetchMetaNumbers([]);
         fetchCashboxes();
         const interval = setInterval(() => {
             fetchReceipts(true);
@@ -1205,10 +1260,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             const resolvedPersonCode = selectedPerson ? selectedPerson.personCode : '';
             const resolvedPersonName = selectedPerson ? selectedPerson.fullName : personQuery.trim();
 
+            const cleanReceiptNoPayload = normalizeToAsciiDigits(receiptNoInput).trim();
+            const cleanPoshtNomrehPayload = normalizeToAsciiDigits(poshtNomreh).trim();
             const payload = {
                 fiscalYear,
-                receiptNo: receiptNoInput.trim() || undefined,
-                poshtNomreh: poshtNomreh.trim() || '1',
+                receiptNo: cleanReceiptNoPayload || undefined,
+                poshtNomreh: cleanPoshtNomrehPayload || cleanReceiptNoPayload || '1',
                 docDate: resolvedDocDate,
                 docDateShamsi: docDateShamsi.trim(),
                 personCode: resolvedPersonCode,
@@ -1228,7 +1285,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     bankName: r.bankName.trim() || 'سامان',
                     inNameOf: r.inNameOf.trim() || resolvedPersonName,
                     accountNo: String(r.accountNo || '').trim(),
-                    poshtNomreh: poshtNomreh.trim() || '1',
+                    poshtNomreh: cleanPoshtNomrehPayload || cleanReceiptNoPayload || '1',
                     rowSeq: idx + 1,
                     description: r.description?.trim() || '',
                     registrationType: r.registrationType || '',
@@ -1284,7 +1341,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 setIsPrintModalOpen(true);
 
                 // Reset form for next entry with automatic +1 from the newly created receipt
-                const cleanSubmittedNo = String(payload.poshtNomreh || payload.receiptNo || '').replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d))).replace(/[^\d]/g, '');
+                const cleanSubmittedNo = normalizeToAsciiDigits(String(payload.poshtNomreh || payload.receiptNo || '')).replace(/[^\d]/g, '');
                 const submittedNum = parseInt(cleanSubmittedNo, 10);
                 const nextSeqNo = (submittedNum > 0 && submittedNum < 50000) ? String(submittedNum + 1) : '';
 
@@ -1376,7 +1433,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 }
                 setSuccessMessage(msg);
                 setReviewingReceipt(null);
-                fetchReceipts(true);
+                await fetchReceipts(true);
+                fetchMetaNumbers();
             } else {
                 setErrorMessage(data.error || 'خطا در ذخیره تغییرات رسید');
             }
@@ -1498,7 +1556,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
             if (data.success) {
                 setSuccessMessage('رسید دریافت چک با موفقیت حذف گردید.');
                 setSelectedDetailReceipt(null);
-                fetchReceipts(true);
+                await fetchReceipts(true);
+                fetchMetaNumbers();
             } else {
                 setErrorMessage(data.error || 'خطا در حذف رسید');
             }
@@ -1535,6 +1594,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 setCancelModalReceipt(null);
                 setSelectedDetailReceipt((prev: any) => (prev && prev.id === receiptId ? data.receipt : prev));
                 await fetchReceipts(true);
+                fetchMetaNumbers();
             } else {
                 setErrorMessage(data.error || 'خطا در ابطال رسید');
             }
@@ -2710,8 +2770,8 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                         <button
                                             type="button"
                                             onClick={() => {
-                                                const lastVal = getArchiveLatestSequence(receiptsList) || 848;
-                                                const nextVal = lastVal + 1;
+                                                const lastVal = getArchiveLatestSequence(receiptsList, fiscalYear);
+                                                const nextVal = manualMetaOverrideNext ?? (lastVal > 0 ? lastVal + 1 : 1);
                                                 setReceiptNoInput(String(nextVal));
                                                 setPoshtNomreh(String(nextVal));
                                             }}
@@ -2750,7 +2810,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                             document.getElementById('input-posht-nomreh')?.focus();
                                         }
                                     }}
-                                    placeholder="مثال: ۸۴۹"
+                                    placeholder="مثال: ۱ یا ۱۳۹۲"
                                     className="w-full bg-blue-50/60 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800 rounded-xl px-3 py-2.5 text-xs font-mono font-black text-blue-700 dark:text-blue-300 outline-none focus:border-blue-500 focus:bg-white dark:focus:bg-slate-900 transition-colors"
                                 />
                             </div>
@@ -2761,14 +2821,19 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                     <span className="flex items-center gap-1.5">
                                         <span>شماره پشت‌نمره رسید *</span>
                                         <span className="text-[10px] text-emerald-600 font-normal">
-                                            (آخرین در بایگانی: {toPersianDigits(getArchiveLatestSequence(receiptsList) || 848)})
+                                            {(() => {
+                                                const latest = getArchiveLatestSequence(receiptsList, fiscalYear);
+                                                return latest > 0
+                                                    ? `(آخرین در بایگانی این سال مالی: ${toPersianDigits(latest)})`
+                                                    : '(سال مالی جدید: شروع از ۱)';
+                                            })()}
                                         </span>
                                     </span>
                                     <button
                                         type="button"
                                         onClick={() => {
-                                            const lastVal = getArchiveLatestSequence(receiptsList) || 848;
-                                            const nextVal = lastVal + 1;
+                                            const lastVal = getArchiveLatestSequence(receiptsList, fiscalYear);
+                                            const nextVal = manualMetaOverrideNext ?? (lastVal > 0 ? lastVal + 1 : 1);
                                             setPoshtNomreh(String(nextVal));
                                             setReceiptNoInput(String(nextVal));
                                         }}
@@ -3091,8 +3156,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     type="button"
                                                                     onClick={(e) => {
                                                                         e.stopPropagation();
-                                                                        setEditingReceiptNoItem({ id: rec.id, currentNo: String(rec.receiptNo || rec.id) });
-                                                                        setTempQuickReceiptNo(String(rec.receiptNo || rec.id));
+                                                                        const rStr = normalizeToAsciiDigits(String(rec.receiptNo || rec.id || ''));
+                                                                        const pStr = normalizeToAsciiDigits(String(rec.poshtNomreh || rStr));
+                                                                        setEditingReceiptNoItem({ id: rec.id, currentNo: rStr, currentPoshtNomreh: pStr });
+                                                                        setTempQuickReceiptNo(rStr);
+                                                                        setTempQuickPoshtNomreh(pStr);
+                                                                        setSyncQuickPoshtNomreh(!rec.poshtNomreh || pStr === rStr);
                                                                     }}
                                                                     className="p-0.5 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 rounded transition-colors cursor-pointer"
                                                                     title="ویرایش شماره رسید"
@@ -3271,8 +3340,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                 type="button"
                                                                 onClick={(e) => {
                                                                     e.stopPropagation();
-                                                                    setEditingReceiptNoItem({ id: rec.id, currentNo: String(rec.receiptNo || rec.id) });
-                                                                    setTempQuickReceiptNo(String(rec.receiptNo || rec.id));
+                                                                    const rStr = normalizeToAsciiDigits(String(rec.receiptNo || rec.id || ''));
+                                                                    const pStr = normalizeToAsciiDigits(String(rec.poshtNomreh || rStr));
+                                                                    setEditingReceiptNoItem({ id: rec.id, currentNo: rStr, currentPoshtNomreh: pStr });
+                                                                    setTempQuickReceiptNo(rStr);
+                                                                    setTempQuickPoshtNomreh(pStr);
+                                                                    setSyncQuickPoshtNomreh(!rec.poshtNomreh || pStr === rStr);
                                                                 }}
                                                                 className="p-0.5 text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 rounded transition-colors cursor-pointer"
                                                                 title="ویرایش شماره رسید (مثلا: ۱۳۹۹)"
@@ -4517,8 +4590,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                                                                     type="button"
                                                                     onClick={(e) => {
                                                                         e.stopPropagation();
-                                                                        setEditingReceiptNoItem({ id: r.id, currentNo: String(r.receiptNo || r.id) });
-                                                                        setTempQuickReceiptNo(String(r.receiptNo || r.id));
+                                                                        const rStr = normalizeToAsciiDigits(String(r.receiptNo || r.id || ''));
+                                                                        const pStr = normalizeToAsciiDigits(String(r.poshtNomreh || rStr));
+                                                                        setEditingReceiptNoItem({ id: r.id, currentNo: rStr, currentPoshtNomreh: pStr });
+                                                                        setTempQuickReceiptNo(rStr);
+                                                                        setTempQuickPoshtNomreh(pStr);
+                                                                        setSyncQuickPoshtNomreh(!r.poshtNomreh || pStr === rStr);
                                                                     }}
                                                                     className="p-1 rounded-md text-slate-400 hover:text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/60 transition-colors cursor-pointer"
                                                                     title="ویرایش شماره رسید (مثلا: ۸۴۸)"
@@ -4800,9 +4877,10 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                     isCeoOrAdmin={isCeoOrAdmin}
                     canDeleteReceipt={canDeleteReceipt}
                     canEditReceipt={canEditReceipt}
-                    onUpdateReceipt={(updated) => {
+                    onUpdateReceipt={async (updated) => {
                         setSelectedDetailReceipt(updated);
-                        fetchReceipts(true);
+                        await fetchReceipts(true);
+                        fetchMetaNumbers();
                     }}
                 />
             )}
@@ -4832,6 +4910,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                 isOpen={isWorkflowModalOpen}
                 onClose={() => setIsWorkflowModalOpen(false)}
                 currentConfig={workflowConfig}
+                activeFiscalYear={fiscalYear}
                 systemUsers={systemUsersList}
                 companies={companiesList}
                 onSaveSuccess={(updated) => {
@@ -4840,6 +4919,7 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                         setSelectedCompanyId(updated.defaultCompanyId);
                     }
                     fetchReceipts(true);
+                    fetchMetaNumbers();
                 }}
             />
 
@@ -4880,25 +4960,84 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                             </button>
                         </div>
 
-                        <div className="space-y-2">
-                            <label className="block text-xs font-bold text-slate-700 dark:text-slate-300">
-                                شماره رسید جدید:
-                            </label>
-                            <input
-                                type="text"
-                                value={tempQuickReceiptNo}
-                                onChange={(e) => setTempQuickReceiptNo(e.target.value)}
-                                onKeyDown={(e) => {
-                                    if (e.key === 'Enter') {
-                                        handleUpdateQuickReceiptNo(editingReceiptNoItem.id, tempQuickReceiptNo);
-                                    }
-                                }}
-                                autoFocus
-                                placeholder="مثال: ۱۳۹۹"
-                                className="w-full bg-slate-50 dark:bg-slate-800 border-2 border-blue-400 dark:border-blue-600 rounded-2xl px-4 py-3 text-base font-mono font-black text-blue-700 dark:text-blue-300 outline-none focus:bg-white dark:focus:bg-slate-900 transition-all text-center tracking-widest"
-                            />
+                        <div className="space-y-3">
+                            <div>
+                                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1.5">
+                                    شماره رسید جدید:
+                                </label>
+                                <input
+                                    type="text"
+                                    value={tempQuickReceiptNo}
+                                    onChange={(e) => {
+                                        const v = e.target.value;
+                                        setTempQuickReceiptNo(v);
+                                        if (syncQuickPoshtNomreh) {
+                                            setTempQuickPoshtNomreh(v);
+                                        }
+                                    }}
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                            handleUpdateQuickReceiptNo(
+                                                editingReceiptNoItem.id,
+                                                tempQuickReceiptNo,
+                                                syncQuickPoshtNomreh ? tempQuickReceiptNo : tempQuickPoshtNomreh,
+                                                syncQuickPoshtNomreh
+                                            );
+                                        }
+                                    }}
+                                    autoFocus
+                                    placeholder="مثال: 1399"
+                                    className="w-full bg-slate-50 dark:bg-slate-800 border-2 border-blue-400 dark:border-blue-600 rounded-2xl px-4 py-3 text-base font-mono font-black text-blue-700 dark:text-blue-300 outline-none focus:bg-white dark:focus:bg-slate-900 transition-all text-center tracking-widest"
+                                />
+                            </div>
+
+                            <div className="pt-1">
+                                <div className="flex items-center justify-between mb-1.5">
+                                    <label className="text-xs font-bold text-slate-700 dark:text-slate-300">
+                                        شماره پشت‌نمره:
+                                    </label>
+                                    <label className="flex items-center gap-1.5 text-[11px] font-bold text-amber-600 dark:text-amber-400 cursor-pointer select-none">
+                                        <input
+                                            type="checkbox"
+                                            checked={syncQuickPoshtNomreh}
+                                            onChange={(e) => {
+                                                const checked = e.target.checked;
+                                                setSyncQuickPoshtNomreh(checked);
+                                                if (checked) {
+                                                    setTempQuickPoshtNomreh(tempQuickReceiptNo);
+                                                }
+                                            }}
+                                            className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                                        />
+                                        <span>همگام با شماره رسید</span>
+                                    </label>
+                                </div>
+                                <input
+                                    type="text"
+                                    value={syncQuickPoshtNomreh ? tempQuickReceiptNo : tempQuickPoshtNomreh}
+                                    disabled={syncQuickPoshtNomreh}
+                                    onChange={(e) => setTempQuickPoshtNomreh(e.target.value)}
+                                    onKeyDown={(e) => {
+                                        if (e.key === 'Enter') {
+                                            handleUpdateQuickReceiptNo(
+                                                editingReceiptNoItem.id,
+                                                tempQuickReceiptNo,
+                                                syncQuickPoshtNomreh ? tempQuickReceiptNo : tempQuickPoshtNomreh,
+                                                syncQuickPoshtNomreh
+                                            );
+                                        }
+                                    }}
+                                    placeholder="مثال: 1399"
+                                    className={`w-full rounded-2xl px-4 py-2.5 text-sm font-mono font-bold outline-none transition-all text-center tracking-widest border ${
+                                        syncQuickPoshtNomreh
+                                            ? 'bg-slate-100 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-500 cursor-not-allowed'
+                                            : 'bg-amber-50/60 dark:bg-amber-950/30 border-amber-400 dark:border-amber-600 text-amber-700 dark:text-amber-300 focus:bg-white dark:focus:bg-slate-900'
+                                    }`}
+                                />
+                            </div>
+
                             <p className="text-[11px] text-slate-400 leading-relaxed">
-                                این شماره در تمامی اسناد، گزارشات، فایل پرینت A5 و فرآیند تاییدیه مالی جایگزین خواهد شد.
+                                این شماره در تمامی اسناد، گزارشات، فایل پرینت A5، شماره پشت‌نمره (در صورت انتخاب) و توالی بعدی فرم جایگزین خواهد شد.
                             </p>
                         </div>
 
@@ -4913,7 +5052,12 @@ export const SayanChequeReceiptsTab: React.FC<Props> = ({
                             </button>
                             <button
                                 type="button"
-                                onClick={() => handleUpdateQuickReceiptNo(editingReceiptNoItem.id, tempQuickReceiptNo)}
+                                onClick={() => handleUpdateQuickReceiptNo(
+                                    editingReceiptNoItem.id,
+                                    tempQuickReceiptNo,
+                                    syncQuickPoshtNomreh ? tempQuickReceiptNo : tempQuickPoshtNomreh,
+                                    syncQuickPoshtNomreh
+                                )}
                                 disabled={savingQuickReceiptNo}
                                 className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-md shadow-blue-500/20 cursor-pointer disabled:opacity-50"
                             >

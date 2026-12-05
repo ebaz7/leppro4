@@ -4,6 +4,7 @@ import { jsPDF } from 'jspdf';
 import { Capacitor } from '@capacitor/core';
 import toast from 'react-hot-toast';
 import { saveBlobAndOpenFile } from '../services/fileService';
+import { getEffectiveApiUrl, getAuthToken } from '../services/apiService';
 import { isAndroidApp, isElectronDesktop, isTauriDesktopOnly } from './platformDetection';
 
 type PdfFormat = 'A4' | 'A5';
@@ -75,12 +76,12 @@ export const injectOrientationStylesIntoHtml = (
       <style id="dlkam-orientation-override">
         @page {
           size: A4 ${isLandscape ? 'landscape' : 'portrait'};
-          margin: ${isLandscape ? '6mm 7mm' : '7mm 8mm'};
+          margin: ${isLandscape ? '8mm 7mm 12mm 7mm' : '9mm 8mm 13mm 8mm'};
         }
         html, body {
           width: 100%;
           margin: 0;
-          padding: 6px;
+          padding: 8px;
           box-sizing: border-box;
           direction: rtl;
         }
@@ -91,6 +92,9 @@ export const injectOrientationStylesIntoHtml = (
           table-layout: auto;
           ${isLandscape ? 'font-size: 9.5px !important;' : ''}
         }
+        thead { display: table-header-group; }
+        tfoot { display: table-footer-group; }
+        tr, .no-break, .kpi-grid { break-inside: avoid; page-break-inside: avoid; }
         th, td {
           ${isLandscape ? 'padding: 4px 4px !important; font-size: 9.5px !important;' : ''}
           word-break: break-word;
@@ -334,14 +338,52 @@ export const printPdfOrImageInPage = async (
 export const generatePdfFromHtml = async (
     htmlString: string,
     filename: string,
-    options?: { orientation?: PdfOrientationSetting }
+    options?: { orientation?: PdfOrientationSetting; forceClientOnly?: boolean }
 ): Promise<Blob | undefined> => {
-    try {
-        const resolvedOrientation: PdfOrientation =
-            !options?.orientation || options.orientation === 'auto'
-                ? detectHtmlOrientation(htmlString, filename)
-                : options.orientation;
+    const resolvedOrientation: PdfOrientation =
+        !options?.orientation || options.orientation === 'auto'
+            ? detectHtmlOrientation(htmlString, filename)
+            : options.orientation;
 
+    // 1. Primary High-Fidelity Server Puppeteer Engine (vector text, repeating table headers, zero sliced rows or clipped headers)
+    if (!options?.forceClientOnly) {
+        try {
+            const token = getAuthToken();
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (token) headers['Authorization'] = `Bearer ${token}`;
+
+            const renderRes = await fetch(getEffectiveApiUrl('/api/render-html-to-pdf'), {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                    html: htmlString,
+                    filename: filename || `Report_${Date.now()}.pdf`,
+                    landscape: resolvedOrientation === 'landscape',
+                    orientation: options?.orientation && options.orientation !== 'auto' ? resolvedOrientation : undefined
+                })
+            });
+
+            if (renderRes.ok) {
+                const renderData = await renderRes.json().catch(() => null);
+                if (renderData?.url) {
+                    const fileHeaders: Record<string, string> = {};
+                    if (token) fileHeaders['Authorization'] = `Bearer ${token}`;
+                    const pdfRes = await fetch(getEffectiveApiUrl(renderData.url), { headers: fileHeaders });
+                    if (pdfRes.ok) {
+                        const pdfBlob = await pdfRes.blob();
+                        if (pdfBlob && pdfBlob.size > 500) {
+                            return new Blob([pdfBlob], { type: 'application/pdf' });
+                        }
+                    }
+                }
+            }
+        } catch (serverErr) {
+            console.warn('[pdfGenerator] Server Puppeteer PDF failed, falling back to client renderer:', serverErr);
+        }
+    }
+
+    // 2. Fallback Client Renderer (offline safety)
+    try {
         const isLandscape = resolvedOrientation === 'landscape';
         const targetWidthPx = isLandscape ? 1123 : 794;
         const targetHeightPx = isLandscape ? 794 : 1123;
@@ -349,10 +391,12 @@ export const generatePdfFromHtml = async (
         const styledHtml = injectOrientationStylesIntoHtml(htmlString, resolvedOrientation);
 
         const iframe = document.createElement('iframe');
-        iframe.style.position = 'absolute';
+        iframe.style.position = 'fixed';
+        iframe.style.top = '0';
+        iframe.style.left = '-10000px';
         iframe.style.width = `${targetWidthPx}px`;
         iframe.style.height = `${targetHeightPx}px`;
-        iframe.style.left = '-9999px';
+        iframe.style.border = '0';
         document.body.appendChild(iframe);
         
         const doc = iframe.contentWindow?.document;
@@ -384,9 +428,14 @@ export const generatePdfFromHtml = async (
             scale: 2,
             useCORS: true,
             logging: false,
+            backgroundColor: '#ffffff',
+            scrollX: 0,
+            scrollY: 0,
+            x: 0,
+            y: 0,
             windowWidth: actualScrollWidth,
             width: actualScrollWidth,
-            windowHeight: doc.body.scrollHeight > targetHeightPx ? doc.body.scrollHeight : targetHeightPx
+            windowHeight: Math.max(doc.body.scrollHeight || targetHeightPx, targetHeightPx)
         });
 
         const imgData = canvas.toDataURL('image/jpeg', 0.98);

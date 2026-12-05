@@ -107,10 +107,22 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
     };
 
     const handleSaveReceiptNo = async () => {
-        const cleanNo = tempReceiptNo.trim();
+        const cleanNo = tempReceiptNo
+            .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+            .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+            .trim();
         if (!cleanNo) {
             return;
         }
+        const prevReceiptNorm = String(receipt.receiptNo || '')
+            .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+            .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+            .trim();
+        const prevPoshtNorm = String(receipt.poshtNomreh || '')
+            .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+            .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+            .trim();
+        const shouldSyncPosht = !prevPoshtNorm || prevPoshtNorm === prevReceiptNorm;
         setSavingReceiptNo(true);
         try {
             const res = await apiFetch(`/api/sayan/cheque-receipts/${receipt.id}/update-receipt-no`, {
@@ -118,6 +130,7 @@ export const ChequeReceiptDetailModal: React.FC<Props> = ({
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     receiptNo: cleanNo,
+                    syncPoshtNomreh: shouldSyncPosht,
                     currentUser: { id: currentUser?.id, username: currentUser?.username, name: currentUser?.fullName || currentUser?.name, role: currentUser?.role }
                 })
             });

@@ -2712,7 +2712,7 @@ function App() {
               </Suspense>
             </div>
         ) : isPublicLotteryView ? (
-            <div className="fixed inset-0 z-[99999999] w-full h-full overflow-y-auto overscroll-y-contain bg-slate-950 text-white" style={{ WebkitOverflowScrolling: 'touch', touchAction: 'pan-y' }}>
+            <div id="public-lottery-scroll-view" className="public-lottery-scroll-view" tabIndex={0}>
               <Suspense fallback={<div className="min-h-full flex items-center justify-center p-8 text-slate-300 gap-2"><Loader2 size={20} className="animate-spin text-amber-400" /><span className="text-xs font-bold">در حال بارگذاری قرعه‌کشی...</span></div>}>
                 <PublicLotteryChoicePage />
               </Suspense>

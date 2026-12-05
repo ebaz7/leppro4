@@ -13,12 +13,41 @@ import {
     UserCheck,
     Save,
     RotateCcw,
-    Building2
+    Building2,
+    Hash
 } from 'lucide-react';
 import { getEffectiveApiUrl, getAuthToken } from '../services/apiService';
 const toPersianDigits = (n: number | string) => String(n ?? '').replace(/[0-9]/g, (d) => '۰۱۲۳۴۵۶۷۸۹'[parseInt(d, 10)]);
+const toAsciiDigits = (n: number | string) =>
+    String(n ?? '')
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+
+const normalizeModalFiscalYear = (fyInput?: string): string => {
+    const clean = toAsciiDigits(fyInput || '4').replace(/[^\d]/g, '');
+    if (clean === '1405' || clean === '14050' || clean === '14051') return '4';
+    if (clean === '1404') return '3';
+    if (clean === '1406') return '5';
+    if (clean === '1403') return '2';
+    if (clean === '1407') return '6';
+    if (clean.length > 0 && clean.length <= 2) return clean;
+    return '4';
+};
+
+const MODAL_FISCAL_YEAR_OPTIONS = [
+    { code: '3', label: 'سال مالی ۱۴۰۴ (کد ۳)' },
+    { code: '4', label: 'سال مالی ۱۴۰۵ (کد ۴)' },
+    { code: '5', label: 'سال مالی ۱۴۰۶ (کد ۵)' },
+    { code: '6', label: 'سال مالی ۱۴۰۷ (کد ۶)' }
+];
 
 export type ChequeRegistrationTargetMode = 'sayan' | 'dalkam' | 'both';
+
+export interface ManualFiscalReceiptSequence {
+    nextReceiptNo: number;
+    manualSetAt?: string;
+    updatedAt?: string;
+}
 
 export interface ChequeWorkflowConfig {
     requireCeoApproval: boolean;
@@ -29,12 +58,14 @@ export interface ChequeWorkflowConfig {
     registrationTargetMode?: ChequeRegistrationTargetMode;
     defaultCompanyId?: string;
     defaultCompanyName?: string;
+    manualReceiptSequenceByFiscalYear?: Record<string, ManualFiscalReceiptSequence>;
 }
 
 interface ChequeWorkflowSettingsModalProps {
     isOpen: boolean;
     onClose: () => void;
     currentConfig: ChequeWorkflowConfig;
+    activeFiscalYear?: string;
     systemUsers: Array<{ id: string; name: string; username: string; role: string; roles?: string[] }>;
     companies?: Array<{ id: string; name: string; isAccountingEnabled?: boolean }>;
     onSaveSuccess: (updated: ChequeWorkflowConfig) => void;
@@ -44,6 +75,7 @@ export const ChequeWorkflowSettingsModal: React.FC<ChequeWorkflowSettingsModalPr
     isOpen,
     onClose,
     currentConfig,
+    activeFiscalYear = '4',
     systemUsers,
     companies: propsCompanies,
     onSaveSuccess
@@ -61,8 +93,14 @@ export const ChequeWorkflowSettingsModal: React.FC<ChequeWorkflowSettingsModalPr
         allowedFinalApproverRoles: currentConfig?.allowedFinalApproverRoles || ['ADMIN', 'CEO', 'FINANCIAL', 'ACCOUNTANT'],
         registrationTargetMode: currentConfig?.registrationTargetMode || 'sayan',
         defaultCompanyId: currentConfig?.defaultCompanyId || companiesList[0]?.id || '',
-        defaultCompanyName: currentConfig?.defaultCompanyName || companiesList[0]?.name || ''
+        defaultCompanyName: currentConfig?.defaultCompanyName || companiesList[0]?.name || '',
+        manualReceiptSequenceByFiscalYear: currentConfig?.manualReceiptSequenceByFiscalYear || {}
     });
+
+    const [selectedSeqFy, setSelectedSeqFy] = useState<string>(() => normalizeModalFiscalYear(activeFiscalYear));
+    const [manualNextInput, setManualNextInput] = useState<string>('');
+    const [fyMetaPreview, setFyMetaPreview] = useState<{ nextReceiptNo: number; lastRegisteredReceiptNo: number; manualActive: boolean } | null>(null);
+    const [loadingFyMeta, setLoadingFyMeta] = useState<boolean>(false);
 
     useEffect(() => {
         if (propsCompanies && propsCompanies.length > 0) {
@@ -73,6 +111,7 @@ export const ChequeWorkflowSettingsModal: React.FC<ChequeWorkflowSettingsModalPr
 
     useEffect(() => {
         if (!isOpen) return;
+        setSelectedSeqFy(normalizeModalFiscalYear(activeFiscalYear));
         if (!propsCompanies || propsCompanies.length === 0) {
             const token = getAuthToken();
             const headers: Record<string, string> = {};
@@ -86,10 +125,36 @@ export const ChequeWorkflowSettingsModal: React.FC<ChequeWorkflowSettingsModalPr
                 })
                 .catch(() => {});
         }
-    }, [isOpen, propsCompanies]);
+    }, [isOpen, propsCompanies, activeFiscalYear]);
+
+    useEffect(() => {
+        if (!isOpen) return;
+        let cancelled = false;
+        setLoadingFyMeta(true);
+        const token = getAuthToken();
+        const headers: Record<string, string> = {};
+        if (token) headers['Authorization'] = `Bearer ${token}`;
+        fetch(getEffectiveApiUrl(`/api/sayan/cheque-receipts/meta?fiscalYear=${encodeURIComponent(selectedSeqFy)}`), { headers })
+            .then(r => r.ok ? r.json() : null)
+            .then(data => {
+                if (cancelled || !data) return;
+                const nextNo = Number(data.nextReceiptNo || data.nextPoshtNomreh || 1) || 1;
+                const lastNo = Number(data.lastRegisteredReceiptNo || 0) || 0;
+                setFyMetaPreview({ nextReceiptNo: nextNo, lastRegisteredReceiptNo: lastNo, manualActive: Boolean(data.manualActive) });
+                const configuredVal = config.manualReceiptSequenceByFiscalYear?.[selectedSeqFy]?.nextReceiptNo;
+                setManualNextInput(configuredVal ? String(configuredVal) : String(nextNo));
+            })
+            .catch(() => {})
+            .finally(() => {
+                if (!cancelled) setLoadingFyMeta(false);
+            });
+        return () => { cancelled = true; };
+    }, [isOpen, selectedSeqFy]);
 
     useEffect(() => {
         if (currentConfig) {
+            const normFy = normalizeModalFiscalYear(activeFiscalYear);
+            const map = currentConfig.manualReceiptSequenceByFiscalYear || {};
             setConfig({
                 requireCeoApproval: currentConfig.requireCeoApproval ?? false,
                 autoRegisterAfterAccounting: currentConfig.autoRegisterAfterAccounting ?? true,
@@ -98,8 +163,12 @@ export const ChequeWorkflowSettingsModal: React.FC<ChequeWorkflowSettingsModalPr
                 allowedFinalApproverRoles: currentConfig.allowedFinalApproverRoles || ['ADMIN', 'CEO', 'FINANCIAL', 'ACCOUNTANT'],
                 registrationTargetMode: currentConfig.registrationTargetMode || 'sayan',
                 defaultCompanyId: currentConfig.defaultCompanyId || companiesList[0]?.id || '',
-                defaultCompanyName: currentConfig.defaultCompanyName || companiesList[0]?.name || ''
+                defaultCompanyName: currentConfig.defaultCompanyName || companiesList[0]?.name || '',
+                manualReceiptSequenceByFiscalYear: map
             });
+            if (map[normFy]?.nextReceiptNo) {
+                setManualNextInput(String(map[normFy].nextReceiptNo));
+            }
         }
     }, [currentConfig, isOpen]);
 
@@ -109,6 +178,26 @@ export const ChequeWorkflowSettingsModal: React.FC<ChequeWorkflowSettingsModalPr
     const [userSearchTerm, setUserSearchTerm] = useState('');
 
     if (!isOpen || typeof document === 'undefined') return null;
+
+    const handleApplyManualSequenceToDraft = (explicitNext?: number, clearOverride = false) => {
+        setConfig(prev => {
+            const nextMap = { ...(prev.manualReceiptSequenceByFiscalYear || {}) };
+            if (clearOverride) {
+                (nextMap as any)[selectedSeqFy] = null;
+            } else {
+                const rawDigits = explicitNext ?? parseInt(toAsciiDigits(manualNextInput).replace(/[^\d]/g, ''), 10);
+                if (!isNaN(rawDigits) && rawDigits > 0 && rawDigits < 50000) {
+                    nextMap[selectedSeqFy] = {
+                        nextReceiptNo: rawDigits,
+                        manualSetAt: new Date().toISOString(),
+                        updatedAt: new Date().toISOString()
+                    };
+                    setManualNextInput(String(rawDigits));
+                }
+            }
+            return { ...prev, manualReceiptSequenceByFiscalYear: nextMap };
+        });
+    };
 
     const handleToggleCeoApproval = (required: boolean) => {
         setConfig(prev => ({
@@ -133,13 +222,33 @@ export const ChequeWorkflowSettingsModal: React.FC<ChequeWorkflowSettingsModalPr
         setSaving(true);
         setErrorMessage(null);
         try {
+            const payloadToSave: any = { ...config };
+            const parsedManual = parseInt(toAsciiDigits(manualNextInput).replace(/[^\d]/g, ''), 10);
+            const activeManualEntry = (config.manualReceiptSequenceByFiscalYear || {})[selectedSeqFy];
+            if (
+                activeManualEntry &&
+                !isNaN(parsedManual) &&
+                parsedManual > 0 &&
+                parsedManual < 50000 &&
+                activeManualEntry.nextReceiptNo !== parsedManual
+            ) {
+                payloadToSave.manualReceiptSequenceByFiscalYear = {
+                    ...(config.manualReceiptSequenceByFiscalYear || {}),
+                    [selectedSeqFy]: {
+                        nextReceiptNo: parsedManual,
+                        manualSetAt: new Date().toISOString(),
+                        updatedAt: new Date().toISOString()
+                    }
+                };
+            }
+
             const token = getAuthToken();
             const headers: Record<string, string> = { 'Content-Type': 'application/json' };
             if (token) headers['Authorization'] = `Bearer ${token}`;
             const res = await fetch(getEffectiveApiUrl('/api/sayan/cheque-receipts/workflow-config'), {
                 method: 'POST',
                 headers,
-                body: JSON.stringify(config)
+                body: JSON.stringify(payloadToSave)
             });
 
             let data: any = {};
@@ -305,6 +414,93 @@ export const ChequeWorkflowSettingsModal: React.FC<ChequeWorkflowSettingsModalPr
                                     <option key={c.id} value={c.id}>{c.name}</option>
                                 ))}
                             </select>
+                        </div>
+                    </div>
+
+                    {/* Section 0B: Fiscal-Year-Scoped Receipt & Posht-Nomreh Manual Sequence */}
+                    <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-3">
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                            <label className="font-black text-slate-900 dark:text-slate-100 text-xs flex items-center gap-2">
+                                <Hash className="w-4 h-4 text-blue-600" />
+                                <span>شماره‌گذاری رسید دریافت چک و پشت‌نمره (وابسته به سال مالی):</span>
+                            </label>
+                            <select
+                                value={selectedSeqFy}
+                                onChange={(e) => setSelectedSeqFy(e.target.value)}
+                                className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
+                            >
+                                {MODAL_FISCAL_YEAR_OPTIONS.map(opt => (
+                                    <option key={opt.code} value={opt.code}>{opt.label}</option>
+                                ))}
+                            </select>
+                        </div>
+
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                            شماره رسید و پشت‌نمره برای هر سال مالی مستقل است و در سال مالی جدید به‌صورت خودکار از <strong className="text-slate-800 dark:text-slate-200">۱</strong> آغاز می‌شود. همچنین می‌توانید شماره شروع یا شماره بعدی این سال مالی را دستی تنظیم کنید.
+                        </p>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
+                            <div className="sm:col-span-5">
+                                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                                    شماره بعدی / شروع دستی در این سال مالی:
+                                </label>
+                                <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={manualNextInput}
+                                    onChange={(e) => setManualNextInput(e.target.value)}
+                                    placeholder="مثال: ۱ یا ۱۳۹۲"
+                                    className="w-full bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 rounded-xl px-3 py-2 text-xs font-mono font-black text-blue-700 dark:text-blue-300 outline-none focus:border-blue-500 text-center tabular-nums"
+                                />
+                            </div>
+                            <div className="sm:col-span-7 flex flex-wrap items-center gap-2">
+                                <button
+                                    type="button"
+                                    onClick={() => handleApplyManualSequenceToDraft()}
+                                    className="px-3 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                                >
+                                    اعمال شماره دستی
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleApplyManualSequenceToDraft(1)}
+                                    className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-bold transition-colors cursor-pointer"
+                                >
+                                    شروع از ۱
+                                </button>
+                                {config.manualReceiptSequenceByFiscalYear?.[selectedSeqFy] && (
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            handleApplyManualSequenceToDraft(undefined, true);
+                                            if (fyMetaPreview) setManualNextInput(String(fyMetaPreview.lastRegisteredReceiptNo + 1 || 1));
+                                        }}
+                                        className="px-2.5 py-2 rounded-xl text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-[11px] font-bold transition-colors cursor-pointer"
+                                    >
+                                        حذف تنظیم دستی
+                                    </button>
+                                )}
+                            </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 pt-1 border-t border-slate-200/70 dark:border-slate-700/70">
+                            <span>
+                                وضعیت فعلی سال مالی انتخابی:{' '}
+                                {loadingFyMeta ? (
+                                    <span>در حال بررسی...</span>
+                                ) : fyMetaPreview ? (
+                                    <strong className="text-slate-800 dark:text-slate-200 font-mono tabular-nums">
+                                        آخرین شماره: {toPersianDigits(fyMetaPreview.lastRegisteredReceiptNo)} · بعدی: {toPersianDigits(fyMetaPreview.nextReceiptNo)}
+                                    </strong>
+                                ) : (
+                                    <span>آماده</span>
+                                )}
+                            </span>
+                            {config.manualReceiptSequenceByFiscalYear?.[selectedSeqFy]?.nextReceiptNo ? (
+                                <span className="text-blue-700 dark:text-blue-300 font-bold tabular-nums">
+                                    تنظیم دستی در پیش‌نویس: #{toPersianDigits(config.manualReceiptSequenceByFiscalYear[selectedSeqFy]!.nextReceiptNo)} (جهت اعمال نهایی «ذخیره تنظیمات» را بزنید)
+                                </span>
+                            ) : null}
                         </div>
                     </div>
 

@@ -216,32 +216,91 @@ export const normalizeFiscalYear = (fyInput) => {
     return '4';
 };
 
+export const normalizeReceiptDigits = (val) => {
+    if (val === null || val === undefined) return '';
+    return String(val)
+        .trim()
+        .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+};
+
+const parseCleanReceiptNumber = (val) => {
+    const normalized = normalizeReceiptDigits(val);
+    if (!normalized) return '';
+    if (/^\d+$/.test(normalized)) {
+        return Number(normalized);
+    }
+    return normalized;
+};
+
 export const extractValidReceiptSequence = (val) => {
     if (val === null || val === undefined) return null;
     const s = String(val).trim();
     if (!s) return null;
-    // Discard non-receipt IDs like SAYAN_..., RCPT_...
+    // Discard non-receipt IDs like SAYAN_..., RCPT_..., att_...
     if (s.startsWith('SAYAN_') || s.startsWith('RCPT_') || s.startsWith('att_')) return null;
-    const clean = s.replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[^\d]/g, '');
+    const clean = normalizeReceiptDigits(s).replace(/[^\d]/g, '');
     if (!clean) return null;
     const n = parseInt(clean, 10);
     if (isNaN(n) || n <= 0) return null;
-    // Reject Sayan system archive / header IDs (>= 5000, like 186528, 1990)
-    if (n >= 5000) return null;
-    // Reject Persian solar calendar years (1390 to 1410) which are legacy noise or misfiled years in Sayan
-    if (n >= 1390 && n <= 1410) return null;
+    // Reject only large Sayan internal system header/archive IDs (>= 50000)
+    if (n >= 50000) return null;
     return n;
 };
 
+const sanitizeManualReceiptSequenceMap = (rawMap) => {
+    if (!rawMap || typeof rawMap !== 'object' || Array.isArray(rawMap)) return {};
+    const out = {};
+    for (const [rawKey, entry] of Object.entries(rawMap)) {
+        const fyKey = normalizeFiscalYear(rawKey);
+        if (!entry || typeof entry !== 'object') continue;
+        const nextNum = extractValidReceiptSequence(
+            entry.nextReceiptNo ?? entry.startReceiptNo ?? entry.startFrom
+        );
+        if (nextNum) {
+            out[fyKey] = {
+                nextReceiptNo: nextNum,
+                manualSetAt: entry.manualSetAt || new Date().toISOString(),
+                updatedAt: entry.updatedAt || new Date().toISOString()
+            };
+        }
+    }
+    return out;
+};
+
+const getRecordTimestampMs = (r) => {
+    const raw = r?.createdAt || r?.registeredAt || r?.docDate || '';
+    if (!raw) return 0;
+    const t = new Date(raw).getTime();
+    return isNaN(t) ? 0 : t;
+};
+
 export const getNextAppReceiptNumber = (fiscalYear = '4') => {
+    const fy = normalizeFiscalYear(fiscalYear);
     const db = getDb();
-    const list = db.sayan_cheque_receipts || [];
+    const manualMap = db?.sayan_cheque_workflow_config?.manualReceiptSequenceByFiscalYear || {};
+    const manualCfg = manualMap[fy] || null;
+    const manualSetAtMs = manualCfg?.manualSetAt ? new Date(manualCfg.manualSetAt).getTime() : 0;
+
+    const list = [...(db.sayan_cheque_receipts || []), ...(db.chequeReceipts || [])];
     let maxNum = 0;
     for (const r of list) {
+        if (!r || r.status === 'CANCELLED') continue;
+        // Strictly scope to the target fiscal year
+        const recFy = normalizeFiscalYear(r.fiscalYear || '4');
+        if (recFy !== fy) continue;
+        // Skip synthetic SAYAN_DB archive fallback when no explicit receipt number exists
+        if (r.source === 'SAYAN_DB' && !r.receiptNo && String(r.poshtNomreh || '') === String(r.archiveCode || '')) {
+            continue;
+        }
+        if (manualSetAtMs > 0) {
+            const recMs = getRecordTimestampMs(r);
+            if (recMs > 0 && recMs < manualSetAtMs) continue;
+        }
         const candidates = [r.receiptNo, r.poshtNomreh];
         if (Array.isArray(r.cheques)) {
             for (const ch of r.cheques) {
-                if (ch.poshtNomreh) candidates.push(ch.poshtNomreh);
+                if (ch?.poshtNomreh) candidates.push(ch.poshtNomreh);
             }
         }
         for (const val of candidates) {
@@ -251,24 +310,36 @@ export const getNextAppReceiptNumber = (fiscalYear = '4') => {
             }
         }
     }
-    return maxNum > 0 ? maxNum + 1 : 849;
+
+    if (manualCfg?.nextReceiptNo) {
+        const manualNext = extractValidReceiptSequence(manualCfg.nextReceiptNo);
+        if (manualNext) {
+            return maxNum >= manualNext ? maxNum + 1 : manualNext;
+        }
+    }
+
+    // In a new fiscal year with no records yet, start cleanly at 1
+    return maxNum > 0 ? maxNum + 1 : 1;
 };
 
 /**
- * Get Next available numbers:
- * - App Receipt Number (Internal sequential number based on our system)
+ * Get Next available numbers scoped strictly to the given fiscal year:
+ * - App Receipt Number & Posht-Nomreh (independent sequential numbering per fiscal year, starts at 1 in a new year)
+ * - Manual per-fiscal-year configuration override
  * - Sayan Next Document Number (Field_006 in BUR_TBL_008)
  * - Sayan Next Archive Code (Field_005 in BUR_TBL_008)
- * - Next Posht-Nomreh (Chronological or Maximum last registered in archive + 1)
  */
 export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
+    const fy = normalizeFiscalYear(fiscalYear);
     try {
-        const fy = normalizeFiscalYear(fiscalYear);
         const db = getDb();
-        const settings = db?.settings || {};
+        const wfConfig = getChequeWorkflowConfig();
+        const manualCfg = wfConfig?.manualReceiptSequenceByFiscalYear?.[fy] || null;
+        const manualNext = manualCfg?.nextReceiptNo ? extractValidReceiptSequence(manualCfg.nextReceiptNo) : null;
+        const manualSetAtMs = manualCfg?.manualSetAt ? new Date(manualCfg.manualSetAt).getTime() : 0;
 
         // 1. Next Doc No for this fiscal year in Sayan
-        let nextDocNo = 812;
+        let nextDocNo = 1;
         try {
             const docNoRes = await executeSayanQuery(`
                 SELECT MAX(CAST(Field_006 as bigint)) as MaxDocNo 
@@ -282,7 +353,7 @@ export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
         }
 
         // 2. Next Archive Code for this fiscal year in Sayan
-        let nextArchiveCode = 1866;
+        let nextArchiveCode = 1;
         try {
             const archiveRes = await executeSayanQuery(`
                 SELECT MAX(CAST(Field_005 as bigint)) as MaxArchiveCode 
@@ -295,16 +366,26 @@ export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
             console.warn('[Sayan Cheque Service] Failed to query MaxArchiveCode:', e.message);
         }
 
-        // 3. Scan all sources for the true last registered Posht-Nomreh / Receipt Number:
+        // 3. Scan sources strictly scoped to fiscal year `fy`
         const candidateNumbers = [];
 
-        // 3A. Scan local database FIRST (authoritative registered receipts created in the app)
-        const localList = db.sayan_cheque_receipts || [];
+        // 3A. Scan local database records belonging to this fiscal year
+        const localList = [...(db.sayan_cheque_receipts || []), ...(db.chequeReceipts || [])];
         for (const r of localList) {
+            if (!r || r.status === 'CANCELLED') continue;
+            const recFy = normalizeFiscalYear(r.fiscalYear || '4');
+            if (recFy !== fy) continue;
+            if (r.source === 'SAYAN_DB' && !r.receiptNo && String(r.poshtNomreh || '') === String(r.archiveCode || '')) {
+                continue;
+            }
+            if (manualSetAtMs > 0) {
+                const recMs = getRecordTimestampMs(r);
+                if (recMs > 0 && recMs < manualSetAtMs) continue;
+            }
             const vals = [r.receiptNo, r.poshtNomreh];
             if (Array.isArray(r.cheques)) {
                 for (const ch of r.cheques) {
-                    if (ch.poshtNomreh) vals.push(ch.poshtNomreh);
+                    if (ch?.poshtNomreh) vals.push(ch.poshtNomreh);
                 }
             }
             for (const v of vals) {
@@ -315,48 +396,51 @@ export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
             }
         }
 
-        // 3B. Query Sayan ERP for recent OpCode 11 documents by ArchiveCode / DocNo desc
+        // 3B. Query Sayan ERP for recent OpCode 11 documents in this EXACT fiscal year (`h.Field_004 = fy`)
         try {
             const recentSayanDocs = await executeSayanQuery(`
                 SELECT TOP 25 
                     c.Field_016 as PoshtNomreh, 
                     h.Field_006 as DocNo, 
                     h.Field_005 as ArchiveCode,
-                    h.Field_008 as DocDate
-                FROM BUR_TBL_008 h
-                INNER JOIN BUR_TBL_009 r ON r.Field_004 = h.Field_005 AND r.Field_003 = h.Field_004
-                LEFT JOIN BUR_TBL_012 c ON c.Field_001 = r.Field_007
+                    h.Field_008 as DocDate,
+                    h.Field_030 as RegDate
+                FROM BUR_TBL_008 h WITH (NOLOCK)
+                INNER JOIN BUR_TBL_009 r WITH (NOLOCK) ON r.Field_004 = h.Field_005 AND r.Field_003 = h.Field_004
+                LEFT JOIN BUR_TBL_012 c WITH (NOLOCK) ON c.Field_001 = r.Field_007
                 WHERE h.Field_004 = '${fy}' AND h.Field_009 = '11'
                 ORDER BY CAST(h.Field_005 as bigint) DESC
             `);
             if (Array.isArray(recentSayanDocs)) {
                 for (const doc of recentSayanDocs) {
                     const n = extractValidReceiptSequence(doc?.PoshtNomreh);
-                    if (n) {
-                        candidateNumbers.push(n);
+                    if (!n) continue;
+                    if (manualSetAtMs > 0) {
+                        const docTs = new Date(doc?.RegDate || doc?.DocDate || 0).getTime();
+                        if (docTs > 0 && docTs < manualSetAtMs) continue;
                     }
+                    candidateNumbers.push(n);
                 }
             }
         } catch (e) {
             console.warn('[Sayan Cheque Service] Failed to query recentSayanDocs 3B:', e.message);
         }
 
-        // 3C. Check settings configuration if defined
-        if (settings.currentPoshtNomreh) {
-            const parsed = extractValidReceiptSequence(settings.currentPoshtNomreh);
-            if (parsed) candidateNumbers.push(parsed);
-        }
-        if (settings.currentChequeReceiptNumber) {
-            const parsed = extractValidReceiptSequence(settings.currentChequeReceiptNumber);
-            if (parsed) candidateNumbers.push(parsed);
-        }
-
-        // Find the absolute highest/latest registered sequence number (excluding outliers and Sayan IDs)
         const validCandidates = candidateNumbers.filter(n => typeof n === 'number' && !isNaN(n) && n > 0);
-        const lastRegisteredNum = validCandidates.length > 0 ? Math.max(...validCandidates) : 848;
+        const maxRegisteredInFy = validCandidates.length > 0 ? Math.max(...validCandidates) : 0;
 
-        // Next number is last registered + 1
-        const nextNum = lastRegisteredNum > 0 ? (lastRegisteredNum + 1) : 849;
+        let lastRegisteredNum = maxRegisteredInFy;
+        let nextNum = maxRegisteredInFy > 0 ? (maxRegisteredInFy + 1) : 1;
+
+        if (manualNext) {
+            if (maxRegisteredInFy >= manualNext) {
+                lastRegisteredNum = maxRegisteredInFy;
+                nextNum = maxRegisteredInFy + 1;
+            } else {
+                lastRegisteredNum = Math.max(0, manualNext - 1);
+                nextNum = manualNext;
+            }
+        }
 
         return {
             success: true,
@@ -366,23 +450,28 @@ export const getNextChequeReceiptNumbers = async (fiscalYear = '4') => {
             nextPoshtNomreh: nextNum,
             lastRegisteredPoshtNomreh: lastRegisteredNum,
             lastRegisteredReceiptNo: lastRegisteredNum,
+            manualSequenceConfig: manualCfg || null,
+            manualActive: Boolean(manualNext),
             nextDocNo,
             nextArchiveCode,
             commonBanks: COMMON_IRANIAN_BANKS
         };
     } catch (err) {
         console.error('Error fetching next cheque receipt numbers from Sayan:', err);
-        const fallbackNext = getNextAppReceiptNumber(fiscalYear);
+        const fallbackNext = getNextAppReceiptNumber(fy);
         return {
             success: false,
+            fiscalYear: fy,
             error: err.message,
             nextAppReceiptNo: fallbackNext,
             nextReceiptNo: fallbackNext,
             nextPoshtNomreh: fallbackNext,
-            lastRegisteredPoshtNomreh: fallbackNext > 1 ? fallbackNext - 1 : 847,
-            lastRegisteredReceiptNo: fallbackNext > 1 ? fallbackNext - 1 : 847,
-            nextDocNo: 812,
-            nextArchiveCode: 1866,
+            lastRegisteredPoshtNomreh: fallbackNext > 1 ? fallbackNext - 1 : 0,
+            lastRegisteredReceiptNo: fallbackNext > 1 ? fallbackNext - 1 : 0,
+            manualSequenceConfig: null,
+            manualActive: false,
+            nextDocNo: 1,
+            nextArchiveCode: 1,
             commonBanks: COMMON_IRANIAN_BANKS
         };
     }
@@ -1033,8 +1122,10 @@ export const getChequeReceiptsHistory = async (fiscalYear = '4', search = '') =>
 
     // Sort descending by receiptNo / archiveCode / createdAt
     results.sort((a, b) => {
-        if (a.receiptNo && b.receiptNo) {
-            return Number(b.receiptNo) - Number(a.receiptNo);
+        const aSeq = extractValidReceiptSequence(a.receiptNo) ?? (Number(normalizeReceiptDigits(a.receiptNo)) || 0);
+        const bSeq = extractValidReceiptSequence(b.receiptNo) ?? (Number(normalizeReceiptDigits(b.receiptNo)) || 0);
+        if (aSeq && bSeq && aSeq !== bSeq) {
+            return bSeq - aSeq;
         }
         const aNum = Number(a.archiveCode || a.docNo || 0);
         const bNum = Number(b.archiveCode || b.docNo || 0);
@@ -1097,7 +1188,7 @@ export const saveChequeReceiptDraft = async (receiptData, currentUser) => {
         db.sayan_cheque_receipts = [];
     }
 
-    const fy = String(receiptData.fiscalYear || '4');
+    const fy = normalizeFiscalYear(receiptData.fiscalYear || '4');
     const isEdit = Boolean(receiptData.id);
     const existingRecord = isEdit ? db.sayan_cheque_receipts.find(r => r.id === receiptData.id) : null;
     const wfConfig = getChequeWorkflowConfig();
@@ -1164,27 +1255,36 @@ export const saveChequeReceiptDraft = async (receiptData, currentUser) => {
     }
     
     // Internal app receipt number & Posht-Nomreh handling
-    let poshtNomreh = String(receiptData.poshtNomreh || '').trim();
-    let receiptNo = receiptData.receiptNo !== undefined && receiptData.receiptNo !== null && String(receiptData.receiptNo).trim() !== '' 
-        ? String(receiptData.receiptNo).trim() 
-        : '';
+    const normalizedInputPosht = normalizeReceiptDigits(receiptData.poshtNomreh || '');
+    const normalizedInputReceiptNo = normalizeReceiptDigits(
+        receiptData.receiptNo !== undefined && receiptData.receiptNo !== null ? receiptData.receiptNo : ''
+    );
+    let poshtNomreh = normalizedInputPosht;
+    let receiptNo = normalizedInputReceiptNo !== '' ? parseCleanReceiptNumber(normalizedInputReceiptNo) : '';
 
     if (poshtNomreh && !receiptNo) {
-        receiptNo = poshtNomreh;
+        receiptNo = parseCleanReceiptNumber(poshtNomreh);
     } else if (receiptNo && !poshtNomreh) {
-        poshtNomreh = receiptNo;
+        poshtNomreh = String(receiptNo);
     }
 
     if (!receiptNo) {
         if (isEdit) {
-            const existing = db.sayan_cheque_receipts.find(r => r.id === receiptId);
+            const existing = db.sayan_cheque_receipts.find(r => r.id === receiptId)
+                || (db.chequeReceipts || []).find(r => r.id === receiptId);
             receiptNo = existing?.receiptNo || existing?.poshtNomreh || getNextAppReceiptNumber(fy);
-            if (!poshtNomreh) poshtNomreh = String(receiptNo);
+            receiptNo = parseCleanReceiptNumber(receiptNo);
+            if (!poshtNomreh) poshtNomreh = normalizeReceiptDigits(String(receiptNo));
         } else {
             receiptNo = getNextAppReceiptNumber(fy);
             if (!poshtNomreh) poshtNomreh = String(receiptNo);
         }
     }
+
+    const syncedCheques = cleanCheques.map(ch => ({
+        ...ch,
+        poshtNomreh: normalizeReceiptDigits(poshtNomreh || ch.poshtNomreh || String(receiptNo)).trim()
+    }));
 
     // Default status: PENDING_ACCOUNTING (Step 1)
     let status = receiptData.status;
@@ -1196,7 +1296,7 @@ export const saveChequeReceiptDraft = async (receiptData, currentUser) => {
 
     const newRecord = {
         id: receiptId,
-        receiptNo: Number(receiptNo) || receiptNo,
+        receiptNo: parseCleanReceiptNumber(receiptNo) || receiptNo,
         source: 'APP_DRAFT',
         status, // PENDING_ACCOUNTING -> PENDING_CEO -> PROCESSING_SAYAN -> REGISTERED_IN_SAYAN | REGISTERED_IN_DALKAM
         registrationTargetMode: targetMode,
@@ -1205,14 +1305,14 @@ export const saveChequeReceiptDraft = async (receiptData, currentUser) => {
         fiscalYear: fy,
         docNo: receiptData.docNo || null,
         archiveCode: receiptData.archiveCode || null,
-        poshtNomreh: String(poshtNomreh || receiptNo).trim(),
+        poshtNomreh: normalizeReceiptDigits(poshtNomreh || String(receiptNo)).trim(),
         docDate: receiptData.docDate || new Date().toISOString(),
         personCode: String(receiptData.personCode || '').trim(),
         personName: String(receiptData.personName || '').trim(),
         cashboxCode: String(receiptData.cashboxCode || '11001').trim(),
         totalAmount,
         description: String(receiptData.description || '').trim(),
-        cheques: cleanCheques,
+        cheques: syncedCheques,
         attachments: (receiptData.attachments || []).map(persistAttachment).filter(Boolean),
         createdBy: isEdit && receiptData.createdBy ? receiptData.createdBy : (currentUser ? { id: currentUser.id, name: currentUser.fullName || currentUser.name, role: currentUser.role } : null),
         createdAt: isEdit && receiptData.createdAt ? receiptData.createdAt : new Date().toISOString(),
@@ -1269,7 +1369,8 @@ export const approveAccountingReceipt = async (receiptId, currentUser, note = ''
     const db = getDb();
     if (!db.sayan_cheque_receipts) db.sayan_cheque_receipts = [];
 
-    const record = db.sayan_cheque_receipts.find(r => r.id === receiptId);
+    const record = db.sayan_cheque_receipts.find(r => r.id === receiptId)
+        || (db.chequeReceipts || []).find(r => r.id === receiptId);
     if (!record) {
         throw new Error(`رسید با شناسه ${receiptId} یافت نشد.`);
     }
@@ -1277,14 +1378,16 @@ export const approveAccountingReceipt = async (receiptId, currentUser, note = ''
     // Apply any modifications made during accounting review
     if (updatePayload) {
         if (updatePayload.receiptNo !== undefined && updatePayload.receiptNo !== null && String(updatePayload.receiptNo).trim() !== '') {
-            const cleanNo = String(updatePayload.receiptNo).trim();
-            record.receiptNo = !isNaN(Number(cleanNo)) ? Number(cleanNo) : cleanNo;
+            const parsedNo = parseCleanReceiptNumber(updatePayload.receiptNo);
+            if (parsedNo !== '') record.receiptNo = parsedNo;
         }
         if (updatePayload.personCode !== undefined) record.personCode = String(updatePayload.personCode || '').trim();
         if (updatePayload.personName) record.personName = String(updatePayload.personName).trim();
         if (updatePayload.cashboxCode) record.cashboxCode = String(updatePayload.cashboxCode).trim();
         if (updatePayload.description !== undefined) record.description = String(updatePayload.description).trim();
-        if (updatePayload.poshtNomreh) record.poshtNomreh = String(updatePayload.poshtNomreh).trim();
+        if (updatePayload.poshtNomreh !== undefined && String(updatePayload.poshtNomreh).trim() !== '') {
+            record.poshtNomreh = normalizeReceiptDigits(updatePayload.poshtNomreh).trim();
+        }
         if (updatePayload.docDate) record.docDate = updatePayload.docDate;
         if (updatePayload.registrationTargetMode) {
             record.registrationTargetMode = normalizeRegistrationTargetMode(updatePayload.registrationTargetMode);
@@ -1306,6 +1409,8 @@ export const approveAccountingReceipt = async (receiptId, currentUser, note = ''
             }
             record.cheques = normalizedCheques;
             record.totalAmount = record.cheques.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+        } else if (updatePayload.poshtNomreh && Array.isArray(record.cheques)) {
+            record.cheques = record.cheques.map(ch => ({ ...ch, poshtNomreh: record.poshtNomreh }));
         }
         if (Array.isArray(updatePayload.attachments)) {
             record.attachments = updatePayload.attachments.map(persistAttachment).filter(Boolean);
@@ -1400,20 +1505,23 @@ export const updateChequeReceipt = async (receiptId, updatePayload, currentUser)
     const db = getDb();
     if (!db.sayan_cheque_receipts) db.sayan_cheque_receipts = [];
 
-    const record = db.sayan_cheque_receipts.find(r => r.id === receiptId);
+    const record = db.sayan_cheque_receipts.find(r => r.id === receiptId)
+        || (db.chequeReceipts || []).find(r => r.id === receiptId);
     if (!record) {
         throw new Error(`رسید با شناسه ${receiptId} یافت نشد.`);
     }
 
     if (updatePayload.receiptNo !== undefined && updatePayload.receiptNo !== null && String(updatePayload.receiptNo).trim() !== '') {
-        const cleanNo = String(updatePayload.receiptNo).trim();
-        record.receiptNo = !isNaN(Number(cleanNo)) ? Number(cleanNo) : cleanNo;
+        const parsedNo = parseCleanReceiptNumber(updatePayload.receiptNo);
+        if (parsedNo !== '') record.receiptNo = parsedNo;
     }
     if (updatePayload.personCode !== undefined) record.personCode = String(updatePayload.personCode || '').trim();
     if (updatePayload.personName) record.personName = String(updatePayload.personName).trim();
     if (updatePayload.cashboxCode) record.cashboxCode = String(updatePayload.cashboxCode).trim();
     if (updatePayload.description !== undefined) record.description = String(updatePayload.description).trim();
-    if (updatePayload.poshtNomreh) record.poshtNomreh = String(updatePayload.poshtNomreh).trim();
+    if (updatePayload.poshtNomreh !== undefined && String(updatePayload.poshtNomreh).trim() !== '') {
+        record.poshtNomreh = normalizeReceiptDigits(updatePayload.poshtNomreh).trim();
+    }
     if (updatePayload.docDate) record.docDate = updatePayload.docDate;
     if (updatePayload.registrationTargetMode) {
         record.registrationTargetMode = normalizeRegistrationTargetMode(updatePayload.registrationTargetMode);
@@ -1435,6 +1543,8 @@ export const updateChequeReceipt = async (receiptId, updatePayload, currentUser)
         }
         record.cheques = normalizedCheques;
         record.totalAmount = record.cheques.reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
+    } else if (updatePayload.poshtNomreh && Array.isArray(record.cheques)) {
+        record.cheques = record.cheques.map(ch => ({ ...ch, poshtNomreh: record.poshtNomreh }));
     }
     if (Array.isArray(updatePayload.attachments)) {
         record.attachments = updatePayload.attachments.map(persistAttachment).filter(Boolean);
@@ -1455,23 +1565,44 @@ export const updateChequeReceipt = async (receiptId, updatePayload, currentUser)
 };
 
 /**
- * Direct Update of Receipt Number (شماره رسید)
+ * Direct Update of Receipt Number (شماره رسید) & optional Posht-Nomreh (شماره پشت‌نمره)
  */
-export const updateReceiptNumber = async (receiptId, newReceiptNo, currentUser) => {
+export const updateReceiptNumber = async (receiptId, newReceiptNo, currentUser, options = {}) => {
     const db = getDb();
     if (!db.sayan_cheque_receipts) db.sayan_cheque_receipts = [];
 
-    const record = db.sayan_cheque_receipts.find(r => r.id === receiptId || String(r.receiptNo) === String(receiptId));
+    const allLocal = [...db.sayan_cheque_receipts, ...(db.chequeReceipts || [])];
+    const record = allLocal.find(r => r && r.id === receiptId)
+        || allLocal.find(r => r && normalizeReceiptDigits(r.receiptNo) === normalizeReceiptDigits(receiptId));
     if (!record) {
         throw new Error(`رسید با شناسه یا شماره ${receiptId} یافت نشد.`);
     }
 
-    const cleanNo = String(newReceiptNo || '').trim();
+    const cleanNo = normalizeReceiptDigits(newReceiptNo);
     if (!cleanNo) {
         throw new Error('شماره رسید نمی‌تواند خالی باشد.');
     }
 
-    record.receiptNo = !isNaN(Number(cleanNo)) ? Number(cleanNo) : cleanNo;
+    const prevReceiptStr = normalizeReceiptDigits(record.receiptNo || '');
+    const prevPoshtStr = normalizeReceiptDigits(record.poshtNomreh || '');
+    const parsedNo = parseCleanReceiptNumber(cleanNo);
+    record.receiptNo = parsedNo !== '' ? parsedNo : cleanNo;
+
+    const explicitPosht = options?.poshtNomreh !== undefined ? normalizeReceiptDigits(options.poshtNomreh) : '';
+    const shouldSyncPosht = options?.syncPoshtNomreh === true || (prevPoshtStr && prevPoshtStr === prevReceiptStr && options?.syncPoshtNomreh !== false);
+    if (explicitPosht) {
+        record.poshtNomreh = explicitPosht;
+    } else if (shouldSyncPosht || !prevPoshtStr) {
+        record.poshtNomreh = String(record.receiptNo);
+    }
+
+    if ((explicitPosht || shouldSyncPosht) && Array.isArray(record.cheques)) {
+        record.cheques = record.cheques.map(ch => ({
+            ...ch,
+            poshtNomreh: String(record.poshtNomreh || record.receiptNo)
+        }));
+    }
+
     record.updatedAt = new Date().toISOString();
     record.lastEditedBy = currentUser ? { id: currentUser.id, name: currentUser.fullName || currentUser.name } : null;
 
@@ -1865,6 +1996,7 @@ export const getChequeWorkflowConfig = () => {
             registrationTargetMode: modeFromSettings, // 'sayan' (default) | 'dalkam' | 'both'
             defaultCompanyId: defComp.companyId,
             defaultCompanyName: defComp.companyName,
+            manualReceiptSequenceByFiscalYear: sanitizeManualReceiptSequenceMap(db.settings?.manualChequeReceiptSequenceByFiscalYear),
             updatedAt: new Date().toISOString()
         };
         saveDb();
@@ -1874,6 +2006,10 @@ export const getChequeWorkflowConfig = () => {
         const resolvedMode = normalizeRegistrationTargetMode(cfg.registrationTargetMode || db.settings?.chequeReceiptRegistrationMode || 'sayan');
         if (cfg.registrationTargetMode !== resolvedMode) {
             cfg.registrationTargetMode = resolvedMode;
+            dirty = true;
+        }
+        if (!cfg.manualReceiptSequenceByFiscalYear || typeof cfg.manualReceiptSequenceByFiscalYear !== 'object') {
+            cfg.manualReceiptSequenceByFiscalYear = sanitizeManualReceiptSequenceMap(db.settings?.manualChequeReceiptSequenceByFiscalYear);
             dirty = true;
         }
         const defComp = resolveCompanyInfoForReceipt(
@@ -1910,6 +2046,33 @@ export const updateChequeWorkflowConfig = (newConfig = {}) => {
         newConfig.defaultCompanyName !== undefined ? newConfig.defaultCompanyName : (newConfig.defaultChequeCompanyName !== undefined ? newConfig.defaultChequeCompanyName : (current.defaultCompanyName || primary.name))
     );
 
+    const baseManualMap = sanitizeManualReceiptSequenceMap(current.manualReceiptSequenceByFiscalYear);
+    let nextManualMap = { ...baseManualMap };
+    if (newConfig.manualReceiptSequenceByFiscalYear !== undefined) {
+        if (newConfig.manualReceiptSequenceByFiscalYear === null) {
+            nextManualMap = {};
+        } else {
+            const incoming = newConfig.manualReceiptSequenceByFiscalYear;
+            for (const [rawK, val] of Object.entries(incoming || {})) {
+                const k = normalizeFiscalYear(rawK);
+                if (val === null) {
+                    delete nextManualMap[k];
+                } else if (val && typeof val === 'object') {
+                    const parsedNext = extractValidReceiptSequence(val.nextReceiptNo ?? val.startReceiptNo ?? val.startFrom);
+                    if (parsedNext) {
+                        const prevEntry = baseManualMap[k];
+                        const changedNumber = !prevEntry || prevEntry.nextReceiptNo !== parsedNext || Boolean(val.forceResetTimestamp);
+                        nextManualMap[k] = {
+                            nextReceiptNo: parsedNext,
+                            manualSetAt: changedNumber ? (val.manualSetAt || new Date().toISOString()) : prevEntry.manualSetAt,
+                            updatedAt: new Date().toISOString()
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     const updated = {
         requireCeoApproval: typeof newConfig.requireCeoApproval === 'boolean' ? newConfig.requireCeoApproval : current.requireCeoApproval,
         autoRegisterAfterAccounting: typeof newConfig.autoRegisterAfterAccounting === 'boolean' ? newConfig.autoRegisterAfterAccounting : current.autoRegisterAfterAccounting,
@@ -1919,6 +2082,7 @@ export const updateChequeWorkflowConfig = (newConfig = {}) => {
         registrationTargetMode: nextMode,
         defaultCompanyId: nextCompany.companyId,
         defaultCompanyName: nextCompany.companyName,
+        manualReceiptSequenceByFiscalYear: nextManualMap,
         updatedAt: new Date().toISOString()
     };
 
@@ -1927,6 +2091,7 @@ export const updateChequeWorkflowConfig = (newConfig = {}) => {
     db.settings.chequeReceiptRegistrationMode = nextMode;
     db.settings.defaultChequeCompanyId = nextCompany.companyId;
     db.settings.defaultChequeCompanyName = nextCompany.companyName;
+    db.settings.manualChequeReceiptSequenceByFiscalYear = nextManualMap;
 
     saveDb();
     console.log('[Sayan Cheque Service] Workflow config updated:', updated);

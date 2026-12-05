@@ -5,8 +5,10 @@ import {
   AlertTriangle,
   Award,
   Ban,
+  Calendar,
   Check,
   CheckCircle2,
+  Clock,
   Copy,
   Download,
   ExternalLink,
@@ -15,6 +17,7 @@ import {
   LayoutGrid,
   Loader2,
   MessageSquare,
+  Pencil,
   Plus,
   Printer,
   QrCode,
@@ -78,6 +81,7 @@ export const LotteryStudioPanel: React.FC = () => {
   const [printFormat, setPrintFormat] = useState<'a4_cards' | 'carton_stickers'>('a4_cards');
   const [printScope, setPrintScope] = useState<'unused' | 'all'>('unused');
   const [qrTargetOverride, setQrTargetOverride] = useState<'both' | 'chooser' | 'telegram' | 'bale'>('both');
+  const [showScheduleOnPrint, setShowScheduleOnPrint] = useState<boolean>(true);
   const [qrPairMap, setQrPairMap] = useState<Record<string, { telegram?: string; bale?: string; chooser?: string }>>({});
   const [generatingQr, setGeneratingQr] = useState(false);
 
@@ -99,12 +103,23 @@ export const LotteryStudioPanel: React.FC = () => {
   const [newCampaignTitle, setNewCampaignTitle] = useState('');
   const [newCampaignPrefix, setNewCampaignPrefix] = useState('LPN');
   const [newCampaignDate, setNewCampaignDate] = useState('');
+  const [newCampaignDrawTime, setNewCampaignDrawTime] = useState('');
+  const [newCampaignDeadlineDate, setNewCampaignDeadlineDate] = useState('');
+  const [newCampaignDeadlineTime, setNewCampaignDeadlineTime] = useState('23:59');
   const [newCampaignPlatform, setNewCampaignPlatform] = useState<'both' | 'telegram' | 'bale'>('both');
   const [newCampaignDesc, setNewCampaignDesc] = useState('');
   const [newPrizes, setNewPrizes] = useState<Array<{ title: string; winnerCount: number }>>([
     { title: 'جایزه اول (سکه یا اعتبار ویژه خرید)', winnerCount: 1 },
     { title: 'جایزه دوم (تخفیف اختصاصی بار بعدی)', winnerCount: 3 }
   ]);
+
+  // Edit Campaign Schedule Modal
+  const [isEditScheduleOpen, setIsEditScheduleOpen] = useState(false);
+  const [isSavingSchedule, setIsSavingSchedule] = useState(false);
+  const [editDrawDate, setEditDrawDate] = useState('');
+  const [editDrawTime, setEditDrawTime] = useState('');
+  const [editDeadlineDate, setEditDeadlineDate] = useState('');
+  const [editDeadlineTime, setEditDeadlineTime] = useState('23:59');
 
   // Instagram Stage Modal
   const [isStageOpen, setIsStageOpen] = useState(false);
@@ -211,14 +226,29 @@ export const LotteryStudioPanel: React.FC = () => {
     return `${base}?code=${encodeURIComponent(codeItem.code)}`;
   };
 
+  const formatScheduleValue = (dateStr?: string, timeStr?: string) => {
+    const d = String(dateStr || '').trim();
+    const t = String(timeStr || '').trim();
+    if (!d && !t) return '';
+    if (d && t) return `${d} (${t})`;
+    return d || t;
+  };
+
   const formatDualShareText = (codeItem: EnrichedLotteryCode) => {
     const tg = resolveCodeTelegramUrl(codeItem);
     const bale = resolveCodeBaleUrl(codeItem);
     const web = resolveCodeChooserUrl(codeItem);
+    const deadlineText = formatScheduleValue(
+      selectedCampaign?.registrationDeadlineShamsi,
+      selectedCampaign?.registrationDeadlineTime
+    );
+    const drawText = formatScheduleValue(selectedCampaign?.drawDateShamsi, selectedCampaign?.drawTime);
     const lines = [
       `🎟️ کد قرعه‌کشی شما: ${codeItem.code}`,
       `برای ثبت کد، به دلخواه از طریق بله یا تلگرام وارد شوید:`
     ];
+    if (deadlineText) lines.push(`⏳ مهلت ثبت کد: ${deadlineText}`);
+    if (drawText) lines.push(`📅 زمان قرعه‌کشی: ${drawText}`);
     if (bale) lines.push(`🟢 ربات بله: ${bale}`);
     if (tg) lines.push(`🔵 ربات تلگرام: ${tg}`);
     if (web) lines.push(`🌐 صفحه انتخاب سریع: ${web}`);
@@ -310,6 +340,9 @@ export const LotteryStudioPanel: React.FC = () => {
         title: newCampaignTitle.trim(),
         prefix: newCampaignPrefix.trim() || 'LPN',
         drawDateShamsi: newCampaignDate.trim(),
+        drawTime: newCampaignDrawTime.trim(),
+        registrationDeadlineShamsi: newCampaignDeadlineDate.trim(),
+        registrationDeadlineTime: newCampaignDeadlineTime.trim(),
         targetPlatform: newCampaignPlatform,
         description: newCampaignDesc.trim(),
         prizes: validPrizes
@@ -318,6 +351,9 @@ export const LotteryStudioPanel: React.FC = () => {
       setNewCampaignTitle('');
       setNewCampaignDesc('');
       setNewCampaignDate('');
+      setNewCampaignDrawTime('');
+      setNewCampaignDeadlineDate('');
+      setNewCampaignDeadlineTime('23:59');
       await fetchCampaigns(false);
       if (res.campaign?.id) {
         setSelectedCampaignId(res.campaign.id);
@@ -327,6 +363,40 @@ export const LotteryStudioPanel: React.FC = () => {
       setFeedback({ type: 'error', text: err?.message || 'خطا در ایجاد کمپین قرعه‌کشی' });
     } finally {
       setIsSavingCampaign(false);
+    }
+  };
+
+  const openEditScheduleModal = () => {
+    if (!selectedCampaign) return;
+    setEditDrawDate(selectedCampaign.drawDateShamsi || '');
+    setEditDrawTime(selectedCampaign.drawTime || '');
+    setEditDeadlineDate(selectedCampaign.registrationDeadlineShamsi || '');
+    setEditDeadlineTime(selectedCampaign.registrationDeadlineTime || '23:59');
+    setIsEditScheduleOpen(true);
+  };
+
+  const handleSaveSchedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedCampaign) return;
+    setIsSavingSchedule(true);
+    setFeedback(null);
+    try {
+      await apiCall(`/crm/lottery/campaigns/${encodeURIComponent(selectedCampaign.id)}`, 'PUT', {
+        drawDateShamsi: editDrawDate.trim(),
+        drawTime: editDrawTime.trim(),
+        registrationDeadlineShamsi: editDeadlineDate.trim(),
+        registrationDeadlineTime: editDeadlineTime.trim()
+      });
+      setIsEditScheduleOpen(false);
+      await fetchCampaigns(true);
+      setFeedback({
+        type: 'success',
+        text: 'مهلت ثبت کد و زمان برگزاری قرعه‌کشی با موفقیت ذخیره شد و روی کارت‌ها و QR کدها نمایش داده می‌شود.'
+      });
+    } catch (err: any) {
+      setFeedback({ type: 'error', text: err?.message || 'خطا در ذخیره زمان‌بندی جشنواره' });
+    } finally {
+      setIsSavingSchedule(false);
     }
   };
 
@@ -539,19 +609,82 @@ export const LotteryStudioPanel: React.FC = () => {
                 </select>
 
                 {selectedCampaign && (
-                  <button
-                    type="button"
-                    onClick={handleToggleCampaignStatus}
-                    className={`min-h-[40px] px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${
-                      selectedCampaign.status === 'active'
-                        ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300'
-                        : 'border-gray-200 bg-gray-100 text-gray-700 dark:bg-gray-800 dark:border-gray-700 dark:text-gray-300'
-                    }`}
-                  >
-                    {selectedCampaign.status === 'active' ? 'وضعیت: فعال (بستن ثبت‌نام)' : 'بازگشایی ثبت‌نام'}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleToggleCampaignStatus}
+                      className={`min-h-[40px] px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer ${
+                        selectedCampaign.status === 'active'
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:border-emerald-800 dark:text-emerald-300'
+                          : 'border-gray-200 bg-gray-100 text-gray-700 dark:bg-gray-800 dark:border-gray-700 dark:text-gray-300'
+                      }`}
+                    >
+                      {selectedCampaign.status === 'active' ? 'وضعیت: فعال (بستن ثبت‌نام)' : 'بازگشایی ثبت‌نام'}
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={openEditScheduleModal}
+                      className="min-h-[40px] px-3 py-1.5 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-800 dark:text-amber-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Pencil size={13} />
+                      <span>تنظیم مهلت ثبت و زمان قرعه‌کشی</span>
+                    </button>
+                  </>
                 )}
               </div>
+
+              {selectedCampaign && (
+                <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                  <div
+                    className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
+                      selectedCampaign.isRegistrationExpired
+                        ? 'border-rose-200 dark:border-rose-800/60 bg-rose-50/70 dark:bg-rose-950/30'
+                        : 'border-indigo-200 dark:border-indigo-800/60 bg-indigo-50/60 dark:bg-indigo-950/30'
+                    }`}
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Clock
+                        size={15}
+                        className={selectedCampaign.isRegistrationExpired ? 'text-rose-600 shrink-0' : 'text-indigo-600 shrink-0'}
+                      />
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-bold text-gray-500 dark:text-gray-400">مهلت نهایی ثبت کد در قرعه‌کشی</div>
+                        <div className="text-xs font-black text-gray-900 dark:text-white font-mono truncate" dir="ltr">
+                          {formatScheduleValue(
+                            selectedCampaign.registrationDeadlineShamsi,
+                            selectedCampaign.registrationDeadlineTime
+                          ) || 'تنظیم نشده (نامحدود)'}
+                        </div>
+                      </div>
+                    </div>
+                    {selectedCampaign.isRegistrationExpired ? (
+                      <span className="px-2 py-0.5 rounded bg-rose-600 text-white text-[10px] font-black shrink-0">منقضی شده</span>
+                    ) : selectedCampaign.registrationDeadlineShamsi ? (
+                      <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-black shrink-0">در جریان</span>
+                    ) : null}
+                  </div>
+
+                  <div className="p-2.5 rounded-xl border border-amber-200 dark:border-amber-800/60 bg-amber-50/60 dark:bg-amber-950/30 flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Calendar size={15} className="text-amber-600 shrink-0" />
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-bold text-gray-500 dark:text-gray-400">زمان برگزاری قرعه‌کشی</div>
+                        <div className="text-xs font-black text-gray-900 dark:text-white font-mono truncate" dir="ltr">
+                          {formatScheduleValue(selectedCampaign.drawDateShamsi, selectedCampaign.drawTime) || 'تنظیم نشده'}
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={openEditScheduleModal}
+                      className="text-[11px] font-bold text-amber-700 dark:text-amber-300 hover:underline shrink-0 cursor-pointer"
+                    >
+                      ویرایش
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {selectedCampaign && (
                 <div className="w-full grid grid-cols-1 md:grid-cols-3 gap-2 pt-1">
@@ -1104,12 +1237,38 @@ export const LotteryStudioPanel: React.FC = () => {
                       <option value="telegram">فقط QR تلگرام (با نمایش لینک هر دو ربات)</option>
                     </select>
                   </div>
-                  <div className="flex items-end">
-                    <div className="w-full p-2.5 rounded-xl bg-gray-50 dark:bg-gray-800/70 border border-gray-200 dark:border-gray-700 text-[11px] text-gray-600 dark:text-gray-300">
-                      صفحات آماده چاپ: <b className="tabular-nums">{printablePages.length}</b> صفحه A4
-                    </div>
+                  <div className="flex flex-col justify-end gap-1.5">
+                    <label className="flex items-center gap-2 px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 cursor-pointer min-h-[40px]">
+                      <input
+                        type="checkbox"
+                        checked={showScheduleOnPrint}
+                        onChange={e => setShowScheduleOnPrint(e.target.checked)}
+                        className="w-4 h-4 accent-amber-600 rounded"
+                      />
+                      <span className="font-bold text-gray-700 dark:text-gray-200 text-[11px]">
+                        نمایش مهلت ثبت و زمان قرعه‌کشی روی کارت/لیبل QR ({printablePages.length} صفحه)
+                      </span>
+                    </label>
                   </div>
                 </div>
+
+                {showScheduleOnPrint &&
+                  !selectedCampaign.registrationDeadlineShamsi &&
+                  !selectedCampaign.drawDateShamsi && (
+                    <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 flex flex-wrap items-center justify-between gap-2 text-[11px] text-amber-900 dark:text-amber-200">
+                      <span className="font-bold flex items-center gap-1.5">
+                        <Clock size={14} className="text-amber-600" />
+                        برای این کمپین هنوز مهلت ثبت یا زمان قرعه‌کشی ثبت نشده است.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={openEditScheduleModal}
+                        className="px-3 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-black cursor-pointer"
+                      >
+                        ثبت تاریخ و ساعت روی QR کدها
+                      </button>
+                    </div>
+                  )}
               </div>
 
               {/* Printable Sheet Container */}
@@ -1126,11 +1285,23 @@ export const LotteryStudioPanel: React.FC = () => {
                       style={{ maxWidth: '210mm' }}
                     >
                       {/* Page Print Meta Header */}
-                      <div className="flex items-center justify-between border-b border-slate-200 pb-2 mb-3 text-[10px] text-slate-500">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-2 mb-3 text-[10px] text-slate-500">
                         <span className="font-bold text-slate-800">
                           {selectedCampaign.title} — {printFormat === 'a4_cards' ? 'برگه کارت برشی A4' : 'برگه لیبل برچسب روی کارتن'}
                         </span>
-                        <span className="tabular-nums">صفحه {pageIndex + 1} از {printablePages.length}</span>
+                        <div className="flex items-center gap-3">
+                          {showScheduleOnPrint && selectedCampaign.registrationDeadlineShamsi && (
+                            <span className="font-bold text-slate-700">
+                              مهلت ثبت: <b dir="ltr">{formatScheduleValue(selectedCampaign.registrationDeadlineShamsi, selectedCampaign.registrationDeadlineTime)}</b>
+                            </span>
+                          )}
+                          {showScheduleOnPrint && selectedCampaign.drawDateShamsi && (
+                            <span className="font-bold text-amber-800">
+                              قرعه‌کشی: <b dir="ltr">{formatScheduleValue(selectedCampaign.drawDateShamsi, selectedCampaign.drawTime)}</b>
+                            </span>
+                          )}
+                          <span className="tabular-nums">صفحه {pageIndex + 1} از {printablePages.length}</span>
+                        </div>
                       </div>
 
                       {printFormat === 'a4_cards' ? (
@@ -1153,13 +1324,21 @@ export const LotteryStudioPanel: React.FC = () => {
                                 : qrTargetOverride === 'telegram'
                                 ? 'تلگرام'
                                 : 'بله / تلگرام';
+                            const deadlineStr = formatScheduleValue(
+                              selectedCampaign.registrationDeadlineShamsi,
+                              selectedCampaign.registrationDeadlineTime
+                            );
+                            const drawStr = formatScheduleValue(
+                              selectedCampaign.drawDateShamsi,
+                              selectedCampaign.drawTime
+                            );
                             return (
                             <div
                               key={item.id}
-                              className="lottery-card-item border-2 border-dashed border-slate-400 rounded-xl p-2.5 bg-white flex flex-col justify-between gap-2"
+                              className="lottery-card-item border-2 border-dashed border-slate-400 rounded-xl p-2.5 bg-white flex flex-col justify-between gap-1.5"
                               style={{ minHeight: '62mm' }}
                             >
-                              <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-1.5">
+                              <div className="flex items-start justify-between gap-2 border-b border-slate-200 pb-1">
                                 <div className="min-w-0">
                                   <div className="text-xs font-black text-slate-900 truncate">
                                     جشنواره قرعه‌کشی مشتریان لپان بافت
@@ -1178,22 +1357,22 @@ export const LotteryStudioPanel: React.FC = () => {
                                 {showBothQrs ? (
                                   <div className="flex items-center gap-1.5 shrink-0">
                                     {pair.bale && (
-                                      <div className="w-[66px] rounded-lg border-2 border-emerald-500 p-1 bg-white flex flex-col items-center justify-center">
-                                        <img src={pair.bale} alt={`بله ${item.code}`} className="w-[56px] h-[56px] object-contain" />
+                                      <div className="w-[64px] rounded-lg border-2 border-emerald-500 p-1 bg-white flex flex-col items-center justify-center">
+                                        <img src={pair.bale} alt={`بله ${item.code}`} className="w-[54px] h-[54px] object-contain" />
                                         <span className="mt-0.5 text-[9px] font-black text-emerald-800 leading-none">بله</span>
                                       </div>
                                     )}
                                     {pair.telegram && (
-                                      <div className="w-[66px] rounded-lg border-2 border-sky-500 p-1 bg-white flex flex-col items-center justify-center">
-                                        <img src={pair.telegram} alt={`تلگرام ${item.code}`} className="w-[56px] h-[56px] object-contain" />
+                                      <div className="w-[64px] rounded-lg border-2 border-sky-500 p-1 bg-white flex flex-col items-center justify-center">
+                                        <img src={pair.telegram} alt={`تلگرام ${item.code}`} className="w-[54px] h-[54px] object-contain" />
                                         <span className="mt-0.5 text-[9px] font-black text-sky-800 leading-none">تلگرام</span>
                                       </div>
                                     )}
                                   </div>
                                 ) : (
-                                  <div className="w-[82px] shrink-0 rounded-lg border border-slate-300 p-1 bg-white flex flex-col items-center justify-center">
+                                  <div className="w-[80px] shrink-0 rounded-lg border border-slate-300 p-1 bg-white flex flex-col items-center justify-center">
                                     {singleQr ? (
-                                      <img src={singleQr} alt={item.code} className="w-[70px] h-[70px] object-contain" />
+                                      <img src={singleQr} alt={item.code} className="w-[68px] h-[68px] object-contain" />
                                     ) : (
                                       <QrCode size={40} className="text-slate-400" />
                                     )}
@@ -1201,15 +1380,15 @@ export const LotteryStudioPanel: React.FC = () => {
                                   </div>
                                 )}
 
-                                <div className="flex-1 min-w-0 space-y-1.5">
+                                <div className="flex-1 min-w-0 space-y-1">
                                   <div className="px-2 py-1 rounded-lg bg-slate-100 border border-slate-300 text-center">
-                                    <div className="text-[8.5px] text-slate-500 font-bold">کد اختصاصی قرعه‌کشی</div>
+                                    <div className="text-[8px] text-slate-500 font-bold">کد اختصاصی قرعه‌کشی</div>
                                     <div className="font-mono text-sm font-black text-slate-950 tracking-wider tabular-nums" dir="ltr">
                                       {item.code}
                                     </div>
                                   </div>
 
-                                  <div className="text-[9px] text-slate-700 leading-relaxed space-y-0.5">
+                                  <div className="text-[8.5px] text-slate-700 leading-snug space-y-0.5">
                                     <div>۱. به دلخواه با <b>بله</b> یا <b>تلگرام</b> اسکن کنید</div>
                                     <div>۲. نظرسنجی کوتاه رضایت مشتری را تکمیل کنید</div>
                                     <div>۳. ثبت خودکار کد و دریافت شماره شانس</div>
@@ -1217,7 +1396,22 @@ export const LotteryStudioPanel: React.FC = () => {
                                 </div>
                               </div>
 
-                              <div className="border-t border-slate-200 pt-1.5 flex flex-col gap-0.5 text-[8.5px] text-slate-700 font-mono" dir="ltr">
+                              {showScheduleOnPrint && (deadlineStr || drawStr) && (
+                                <div className="rounded-md bg-amber-50 border border-amber-200 px-2 py-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[8.5px] font-bold text-slate-800">
+                                  {deadlineStr && (
+                                    <span>
+                                      ⏳ مهلت ثبت کد: <b className="font-mono text-rose-800" dir="ltr">{deadlineStr}</b>
+                                    </span>
+                                  )}
+                                  {drawStr && (
+                                    <span>
+                                      📅 زمان قرعه‌کشی: <b className="font-mono text-amber-900" dir="ltr">{drawStr}</b>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
+
+                              <div className="border-t border-slate-200 pt-1 flex flex-col gap-0.5 text-[8.5px] text-slate-700 font-mono" dir="ltr">
                                 {baleLink && (
                                   <div className="flex items-center justify-between gap-1 truncate">
                                     <span className="font-sans font-bold text-emerald-800 shrink-0" dir="rtl">بله:</span>
@@ -1252,10 +1446,18 @@ export const LotteryStudioPanel: React.FC = () => {
                                 : qrTargetOverride === 'telegram'
                                 ? pair.telegram
                                 : pair.chooser || pair.telegram || pair.bale;
+                            const deadlineStr = formatScheduleValue(
+                              selectedCampaign.registrationDeadlineShamsi,
+                              selectedCampaign.registrationDeadlineTime
+                            );
+                            const drawStr = formatScheduleValue(
+                              selectedCampaign.drawDateShamsi,
+                              selectedCampaign.drawTime
+                            );
                             return (
                             <div
                               key={item.id}
-                              className="lottery-card-item border border-slate-800 rounded-lg p-2 bg-white flex flex-col justify-between gap-1.5"
+                              className="lottery-card-item border border-slate-800 rounded-lg p-2 bg-white flex flex-col justify-between gap-1"
                               style={{ minHeight: '48mm' }}
                             >
                               <div className="flex items-center justify-between gap-1 border-b border-slate-200 pb-1">
@@ -1271,20 +1473,20 @@ export const LotteryStudioPanel: React.FC = () => {
                                 {showBothQrs ? (
                                   <div className="flex items-center gap-1 shrink-0">
                                     {pair.bale && (
-                                      <div className="w-[54px] border border-emerald-500 rounded p-0.5 bg-white flex flex-col items-center">
-                                        <img src={pair.bale} alt={`بله ${item.code}`} className="w-[48px] h-[48px] object-contain" />
+                                      <div className="w-[52px] border border-emerald-500 rounded p-0.5 bg-white flex flex-col items-center">
+                                        <img src={pair.bale} alt={`بله ${item.code}`} className="w-[46px] h-[46px] object-contain" />
                                         <span className="text-[7.5px] font-black text-emerald-800 leading-none mt-0.5">بله</span>
                                       </div>
                                     )}
                                     {pair.telegram && (
-                                      <div className="w-[54px] border border-sky-500 rounded p-0.5 bg-white flex flex-col items-center">
-                                        <img src={pair.telegram} alt={`تلگرام ${item.code}`} className="w-[48px] h-[48px] object-contain" />
+                                      <div className="w-[52px] border border-sky-500 rounded p-0.5 bg-white flex flex-col items-center">
+                                        <img src={pair.telegram} alt={`تلگرام ${item.code}`} className="w-[46px] h-[46px] object-contain" />
                                         <span className="text-[7.5px] font-black text-sky-800 leading-none mt-0.5">تلگرام</span>
                                       </div>
                                     )}
                                   </div>
                                 ) : (
-                                  <div className="w-[64px] h-[64px] shrink-0 border border-slate-300 rounded p-0.5 bg-white flex items-center justify-center">
+                                  <div className="w-[62px] h-[62px] shrink-0 border border-slate-300 rounded p-0.5 bg-white flex items-center justify-center">
                                     {singleQr ? (
                                       <img src={singleQr} alt={item.code} className="w-full h-full object-contain" />
                                     ) : (
@@ -1296,11 +1498,26 @@ export const LotteryStudioPanel: React.FC = () => {
                                   <div className="bg-slate-900 text-white rounded px-1 py-1 text-center font-mono text-[11px] font-black tracking-wide tabular-nums" dir="ltr">
                                     {item.code}
                                   </div>
-                                  <div className="text-[8px] text-slate-700 leading-snug">
+                                  <div className="text-[7.5px] text-slate-700 leading-snug">
                                     با بله یا تلگرام اسکن کنید و پس از نظرسنجی کد را ثبت نمایید.
                                   </div>
                                 </div>
                               </div>
+
+                              {showScheduleOnPrint && (deadlineStr || drawStr) && (
+                                <div className="bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 flex flex-wrap items-center justify-between gap-x-2 text-[7.5px] font-bold text-slate-800">
+                                  {deadlineStr && (
+                                    <span>
+                                      مهلت ثبت: <b className="font-mono text-rose-800" dir="ltr">{deadlineStr}</b>
+                                    </span>
+                                  )}
+                                  {drawStr && (
+                                    <span>
+                                      قرعه: <b className="font-mono text-amber-900" dir="ltr">{drawStr}</b>
+                                    </span>
+                                  )}
+                                </div>
+                              )}
 
                               <div className="text-[8px] font-mono text-slate-700 border-t border-slate-200 pt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5" dir="ltr">
                                 {baleAddress && <span className="text-emerald-800 font-bold">Bale: {baleAddress}</span>}
@@ -1375,29 +1592,67 @@ export const LotteryStudioPanel: React.FC = () => {
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">تاریخ قرعه‌کشی (شمسی)</label>
-                  <input
-                    type="text"
-                    value={newCampaignDate}
-                    onChange={e => setNewCampaignDate(e.target.value)}
-                    placeholder="مثلاً: 1405/10/15"
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold outline-none focus:border-blue-500"
-                    dir="ltr"
-                  />
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2">
+                    <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">مهلت ثبت کد (شمسی)</label>
+                    <input
+                      type="text"
+                      value={newCampaignDeadlineDate}
+                      onChange={e => setNewCampaignDeadlineDate(e.target.value)}
+                      placeholder="1405/10/14"
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold outline-none focus:border-blue-500"
+                      dir="ltr"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">ساعت پایان</label>
+                    <input
+                      type="text"
+                      value={newCampaignDeadlineTime}
+                      onChange={e => setNewCampaignDeadlineTime(e.target.value)}
+                      placeholder="23:59"
+                      className="w-full min-h-[42px] px-2 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold text-center outline-none focus:border-blue-500"
+                      dir="ltr"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">پلتفرم پیش‌فرض QR</label>
-                  <select
-                    value={newCampaignPlatform}
-                    onChange={e => setNewCampaignPlatform(e.target.value as any)}
-                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-bold outline-none"
-                  >
-                    <option value="both">هر دو ربات (تلگرام + بله)</option>
-                    <option value="telegram">فقط ربات تلگرام</option>
-                    <option value="bale">فقط ربات بله</option>
-                  </select>
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2">
+                    <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">تاریخ قرعه‌کشی (شمسی)</label>
+                    <input
+                      type="text"
+                      value={newCampaignDate}
+                      onChange={e => setNewCampaignDate(e.target.value)}
+                      placeholder="1405/10/15"
+                      className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold outline-none focus:border-blue-500"
+                      dir="ltr"
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">ساعت قرعه</label>
+                    <input
+                      type="text"
+                      value={newCampaignDrawTime}
+                      onChange={e => setNewCampaignDrawTime(e.target.value)}
+                      placeholder="21:00"
+                      className="w-full min-h-[42px] px-2 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold text-center outline-none focus:border-blue-500"
+                      dir="ltr"
+                    />
+                  </div>
                 </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">پلتفرم پیش‌فرض جشنواره</label>
+                <select
+                  value={newCampaignPlatform}
+                  onChange={e => setNewCampaignPlatform(e.target.value as any)}
+                  className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-bold outline-none"
+                >
+                  <option value="both">هر دو ربات (تلگرام + بله)</option>
+                  <option value="telegram">فقط ربات تلگرام</option>
+                  <option value="bale">فقط ربات بله</option>
+                </select>
               </div>
 
               <div>
@@ -1483,6 +1738,109 @@ export const LotteryStudioPanel: React.FC = () => {
               >
                 {isSavingCampaign ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
                 <span>ثبت و شروع جشنواره</span>
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* EDIT SCHEDULE MODAL (DEADLINE + DRAW TIME) */}
+      {isEditScheduleOpen && selectedCampaign && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="no-print fixed inset-0 z-[115] flex items-center justify-center p-3 sm:p-4 bg-black/60 backdrop-blur-sm animate-fade-in"
+          dir="rtl"
+        >
+          <form
+            onSubmit={handleSaveSchedule}
+            className="w-full max-w-md rounded-2xl bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-800 shadow-2xl overflow-hidden"
+          >
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Clock size={18} className="text-amber-300" />
+                <h3 className="text-sm font-black">زمان‌بندی و مهلت ثبت جشنواره</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsEditScheduleOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-white/15"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <div className="p-5 space-y-4 text-xs">
+              <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 text-amber-900 dark:text-amber-200 font-bold">
+                این زمان‌ها به‌صورت خودکار روی کارت‌های A4، لیبل کارتن QR، صفحه عمومی قرعه‌کشی و پیام ربات بله و تلگرام نمایش داده می‌شوند و پس از پایان مهلت، ثبت کد جدید مسدود می‌گردد.
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="col-span-2">
+                  <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">مهلت نهایی ثبت کد (شمسی)</label>
+                  <input
+                    type="text"
+                    value={editDeadlineDate}
+                    onChange={e => setEditDeadlineDate(e.target.value)}
+                    placeholder="مثلاً: 1405/10/14"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold outline-none focus:border-blue-500"
+                    dir="ltr"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">ساعت پایان</label>
+                  <input
+                    type="text"
+                    value={editDeadlineTime}
+                    onChange={e => setEditDeadlineTime(e.target.value)}
+                    placeholder="23:59"
+                    className="w-full min-h-[42px] px-2 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold text-center outline-none focus:border-blue-500"
+                    dir="ltr"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <div className="col-span-2">
+                  <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">تاریخ برگزاری قرعه‌کشی</label>
+                  <input
+                    type="text"
+                    value={editDrawDate}
+                    onChange={e => setEditDrawDate(e.target.value)}
+                    placeholder="مثلاً: 1405/10/15"
+                    className="w-full min-h-[42px] px-3 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold outline-none focus:border-blue-500"
+                    dir="ltr"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-gray-600 dark:text-gray-300 mb-1">ساعت قرعه</label>
+                  <input
+                    type="text"
+                    value={editDrawTime}
+                    onChange={e => setEditDrawTime(e.target.value)}
+                    placeholder="21:00"
+                    className="w-full min-h-[42px] px-2 py-2 rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-800 font-mono font-bold text-center outline-none focus:border-blue-500"
+                    dir="ltr"
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div className="p-4 border-t border-gray-100 dark:border-gray-800 bg-gray-50 dark:bg-gray-800/40 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setIsEditScheduleOpen(false)}
+                className="min-h-[40px] px-4 py-2 rounded-xl bg-gray-200 dark:bg-gray-700 text-gray-700 dark:text-gray-200 text-xs font-bold"
+              >
+                انصراف
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingSchedule}
+                className="min-h-[40px] px-5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-black flex items-center gap-1.5 cursor-pointer"
+              >
+                {isSavingSchedule ? <Loader2 size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
+                <span>ذخیره زمان‌بندی</span>
               </button>
             </div>
           </form>

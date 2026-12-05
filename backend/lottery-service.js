@@ -1,4 +1,5 @@
 import crypto from 'crypto';
+import * as jalaali from 'jalaali-js';
 import { getDb, saveDb } from './db-manager.js';
 import {
     cleanPhone10,
@@ -8,6 +9,77 @@ import {
 } from './customer-marketing-service.js';
 
 const CODE_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+const TEHRAN_UTC_OFFSET_MS = 3.5 * 60 * 60 * 1000;
+
+export const toEnglishDigits = (raw) => {
+    if (raw === undefined || raw === null) return '';
+    return String(raw)
+        .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+};
+
+export const normalizeShamsiDateInput = (raw) => {
+    const clean = toEnglishDigits(raw).trim().replace(/[-.]/g, '/');
+    if (!clean) return '';
+    const match = clean.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+    if (!match) return String(raw || '').trim();
+    const jy = Number(match[1]);
+    const jm = Number(match[2]);
+    const jd = Number(match[3]);
+    if (!jalaali.isValidJalaaliDate(jy, jm, jd)) return clean;
+    return `${String(jy).padStart(4, '0')}/${String(jm).padStart(2, '0')}/${String(jd).padStart(2, '0')}`;
+};
+
+export const normalizeTimeInput = (raw) => {
+    const clean = toEnglishDigits(raw).trim();
+    if (!clean) return '';
+    const match = clean.match(/^(\d{1,2}):(\d{1,2})(?::\d{1,2})?$/);
+    if (!match) return '';
+    const hh = Math.min(23, Math.max(0, Number(match[1])));
+    const mm = Math.min(59, Math.max(0, Number(match[2])));
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+};
+
+export const computeTehranDeadlineMs = (shamsiDateRaw, timeRaw = '') => {
+    const cleanDate = toEnglishDigits(shamsiDateRaw).trim().replace(/[-.]/g, '/');
+    if (!cleanDate) return null;
+    const match = cleanDate.match(/^(\d{4})\/(\d{1,2})\/(\d{1,2})$/);
+    if (!match) return null;
+    const jy = Number(match[1]);
+    const jm = Number(match[2]);
+    const jd = Number(match[3]);
+    if (!jalaali.isValidJalaaliDate(jy, jm, jd)) return null;
+
+    const { gy, gm, gd } = jalaali.toGregorian(jy, jm, jd);
+    const normTime = normalizeTimeInput(timeRaw);
+    let hh = 23;
+    let mm = 59;
+    let ss = 59;
+    let ms = 999;
+    if (normTime) {
+        const [hStr, mStr] = normTime.split(':');
+        hh = Number(hStr);
+        mm = Number(mStr);
+        ss = 59;
+        ms = 999;
+    }
+    return Date.UTC(gy, gm - 1, gd, hh, mm, ss, ms) - TEHRAN_UTC_OFFSET_MS;
+};
+
+export const formatCampaignScheduleLabel = (dateStr, timeStr = '') => {
+    const d = String(dateStr || '').trim();
+    const t = String(timeStr || '').trim();
+    if (!d && !t) return '';
+    if (d && t) return `${d} ساعت ${t}`;
+    return d || t;
+};
+
+export const resolveCampaignDeadlineMs = (campaign = {}) => {
+    if (campaign.registrationDeadlineAt && Number.isFinite(Number(campaign.registrationDeadlineAt))) {
+        return Number(campaign.registrationDeadlineAt);
+    }
+    return computeTehranDeadlineMs(campaign.registrationDeadlineShamsi, campaign.registrationDeadlineTime);
+};
 
 export const normalizeLotteryCodeInput = (raw) => {
     if (!raw) return '';
@@ -105,12 +177,24 @@ export const createLotteryCampaign = (db, input = {}, actorName = 'مدیر سی
     }
 
     const now = Date.now();
+    const drawDateShamsi = normalizeShamsiDateInput(input.drawDateShamsi || '');
+    const drawTime = normalizeTimeInput(input.drawTime || '');
+    const registrationDeadlineShamsi = normalizeShamsiDateInput(input.registrationDeadlineShamsi || '');
+    const registrationDeadlineTime = registrationDeadlineShamsi
+        ? (normalizeTimeInput(input.registrationDeadlineTime || '') || '23:59')
+        : normalizeTimeInput(input.registrationDeadlineTime || '');
+    const registrationDeadlineAt = computeTehranDeadlineMs(registrationDeadlineShamsi, registrationDeadlineTime);
+
     const campaign = {
         id: `lotcmp_${now}_${crypto.randomBytes(3).toString('hex')}`,
         title,
         description: String(input.description || '').trim(),
         prefix: rawPrefix,
-        drawDateShamsi: String(input.drawDateShamsi || '').trim(),
+        drawDateShamsi,
+        drawTime,
+        registrationDeadlineShamsi,
+        registrationDeadlineTime,
+        registrationDeadlineAt,
         targetPlatform: ['telegram', 'bale', 'both'].includes(input.targetPlatform) ? input.targetPlatform : 'both',
         status: 'active',
         prizes,
@@ -212,6 +296,21 @@ export const validateLotteryCodeForEntry = (db, rawCode) => {
     }
     if (campaign.status !== 'active') {
         return { valid: false, reason: `مهلت ثبت کد برای جشنواره «${campaign.title}» به پایان رسیده است.` };
+    }
+
+    const deadlineMs = resolveCampaignDeadlineMs(campaign);
+    if (deadlineMs && Date.now() > deadlineMs) {
+        const deadlineLabel = formatCampaignScheduleLabel(
+            campaign.registrationDeadlineShamsi,
+            campaign.registrationDeadlineTime
+        );
+        return {
+            valid: false,
+            expired: true,
+            codeRecord,
+            campaign,
+            reason: `مهلت ثبت کد برای جشنواره «${campaign.title}»${deadlineLabel ? ` (${deadlineLabel})` : ''} به پایان رسیده است.`
+        };
     }
 
     return { valid: true, codeRecord, campaign };

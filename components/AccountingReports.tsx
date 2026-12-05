@@ -1691,49 +1691,84 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
         const totalBes = sortedList.reduce((sum, r) => sum + (r.bes || 0), 0);
         const totalBal = sortedList.reduce((sum, r) => sum + (r.balance || 0), 0);
 
+        const totalCount = sortedList.length;
+        const netLabel = totalBal > 0 ? 'بدهکار' : (totalBal < 0 ? 'بستانکار' : 'تسویه');
+        const printDateStr = formatDateToJalali(new Date().toISOString());
+
         const docHtml = `
             <html dir="rtl" lang="fa">
             <head>
                 <meta charset="utf-8">
                 <title>${title}</title>
                 <style>
-                    @page { margin: 7mm 8mm; }
-                    * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
-                    body { font-family: 'Tahoma', 'Segoe UI', sans-serif; padding: 15px; background: #fff; color: #000000; direction: rtl; font-weight: bold; }
-                    .header { display: flex; justify-content: space-between; align-items: center; border-bottom: 2.5px solid #000000; padding-bottom: 12px; margin-bottom: 15px; }
-                    .header h1 { margin: 0; font-size: 17px; font-weight: 900; color: #000000; }
-                    .header p { margin: 3px 0 0; font-size: 11.5px; font-weight: bold; color: #000000; }
-                    table { width: 100%; border-collapse: collapse; margin-top: 10px; font-size: 11px; border: 2px solid #000000; }
-                    th, td { border: 1.2px solid #000000 !important; padding: 7px 9px; text-align: right; color: #000000; font-weight: bold; }
-                    th { background-color: #e2e8f0 !important; font-weight: 900; color: #000000 !important; font-size: 11.5px; border: 1.5px solid #000000 !important; }
-                    tr:nth-child(even) { background-color: #f1f5f9; }
-                    .total { font-weight: 900; background: #cbd5e1 !important; color: #000000 !important; font-size: 11.5px; border-top: 2px solid #000000 !important; }
-                    .num { text-align: left; font-family: monospace; font-size: 11.5px; font-weight: 900; color: #000000; }
-                    .footer { text-align: center; margin-top: 25px; font-size: 10.5px; font-weight: bold; color: #000000; border-top: 1.5px dashed #000000; padding-top: 10px; }
+                    @page { size: A4 landscape; margin: 8mm 7mm 12mm 7mm; }
+                    * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+                    body { font-family: 'Vazirmatn', 'Tahoma', sans-serif; padding: 0; margin: 0; background: #ffffff; color: #0f172a; direction: rtl; font-size: 10.5px; line-height: 1.5; }
+                    .doc-header { border-top: 3px solid #0f172a; border-bottom: 1.5px solid #cbd5e1; padding: 10px 4px 12px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; }
+                    .brand-kicker { font-size: 9.5px; color: #475569; font-weight: 700; margin-bottom: 3px; }
+                    .doc-title { margin: 0; font-size: 16px; font-weight: 900; color: #0f172a; letter-spacing: -0.01em; }
+                    .doc-meta { font-size: 10px; color: #475569; margin-top: 4px; font-weight: 600; }
+                    .doc-meta-right { text-align: left; font-size: 10px; color: #334155; font-weight: 600; line-height: 1.7; }
+                    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; break-inside: avoid; page-break-inside: avoid; }
+                    .kpi-box { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 7px 10px; }
+                    .kpi-label { font-size: 9px; color: #64748b; font-weight: 700; margin-bottom: 2px; }
+                    .kpi-val { font-size: 12.5px; font-weight: 900; color: #0f172a; font-variant-numeric: tabular-nums; }
+                    table { width: 100%; border-collapse: collapse; margin-top: 4px; font-size: 10px; border: 1px solid #94a3b8; }
+                    thead { display: table-header-group; }
+                    tfoot { display: table-footer-group; }
+                    tr { break-inside: avoid; page-break-inside: avoid; }
+                    th, td { border: 1px solid #cbd5e1; padding: 5.5px 7px; text-align: right; color: #0f172a; vertical-align: middle; }
+                    th { background-color: #0f172a !important; color: #ffffff !important; font-weight: 800; font-size: 10px; border-color: #1e293b !important; }
+                    tbody tr:nth-child(even) { background-color: #f8fafc; }
+                    .total-row td { font-weight: 900; background: #e2e8f0 !important; color: #0f172a !important; font-size: 10.5px; border-top: 2px solid #0f172a !important; padding: 7px; }
+                    .num { text-align: left; font-family: 'Tahoma', monospace; font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; direction: ltr; }
+                    .muted { color: #94a3b8; font-weight: 500; }
+                    .footer { text-align: center; margin-top: 14px; font-size: 9.5px; color: #64748b; border-top: 1px solid #e2e8f0; padding-top: 8px; }
                 </style>
             </head>
             <body>
-                <div class="header">
+                <div class="doc-header">
                     <div>
-                        <h1>${title}</h1>
-                        <p>دوره مالی: از ${formatDateToJalali(dateFrom)} تا ${formatDateToJalali(dateTo)} ${subInfo ? ` | ${subInfo}` : ''}</p>
+                        <div class="brand-kicker">شرکت تولیدی صنعتی لپان بافت · سیستم جامع حسابداری سایان ERP</div>
+                        <h1 class="doc-title">${title}</h1>
+                        <div class="doc-meta">دوره مالی: از <span dir="ltr">${formatDateToJalali(dateFrom)}</span> تا <span dir="ltr">${formatDateToJalali(dateTo)}</span>${subInfo ? ` · ${subInfo}` : ''}</div>
                     </div>
-                    <div style="text-align: left;">
-                        <p>تاریخ چاپ: ${formatDateToJalali(new Date().toISOString())}</p>
-                        <p>تعداد ردیف: ${sortedList.length} شخص</p>
+                    <div class="doc-meta-right">
+                        <div>تاریخ صدور: <span dir="ltr">${printDateStr}</span></div>
+                        <div>تعداد حساب‌های گزارش: <strong>${totalCount.toLocaleString('fa-IR')}</strong> شخص</div>
                     </div>
                 </div>
+
+                <div class="kpi-grid">
+                    <div class="kpi-box">
+                        <div class="kpi-label">تعداد اشخاص / حساب‌ها</div>
+                        <div class="kpi-val">${totalCount.toLocaleString('fa-IR')} حساب</div>
+                    </div>
+                    <div class="kpi-box">
+                        <div class="kpi-label">جمع کل بدهکار (ریال)</div>
+                        <div class="kpi-val" style="color:#991b1b;">${formatMoney(totalBed)}</div>
+                    </div>
+                    <div class="kpi-box">
+                        <div class="kpi-label">جمع کل بستانکار (ریال)</div>
+                        <div class="kpi-val" style="color:#065f46;">${formatMoney(totalBes)}</div>
+                    </div>
+                    <div class="kpi-box">
+                        <div class="kpi-label">خالص تراز (${netLabel})</div>
+                        <div class="kpi-val" style="color:${totalBal > 0 ? '#be123c' : (totalBal < 0 ? '#047857' : '#0f172a')};">${formatMoney(Math.abs(totalBal))} ریال</div>
+                    </div>
+                </div>
+
                 <table>
                     <thead>
                         <tr>
-                            <th style="width: 40px; text-align: center;">ردیف</th>
-                            <th style="width: 90px; text-align: center;">کد تفصیلی</th>
+                            <th style="width: 36px; text-align: center;">ردیف</th>
+                            <th style="width: 78px; text-align: center;">کد تفصیلی</th>
                             <th>نام شخص / شرکت</th>
-                            <th style="text-align: left; width: 125px;">مجموع بدهکار (ریال)</th>
-                            <th style="text-align: left; width: 125px;">مجموع بستانکار (ریال)</th>
-                            <th style="text-align: left; width: 135px;">مانده حساب (ریال)</th>
-                            <th style="text-align: center; width: 155px;">راس و تاخیر (FIFO)</th>
-                            <th style="width: 65px; text-align: center;">تشخیص</th>
+                            <th style="text-align: left; width: 120px;">مجموع بدهکار (ریال)</th>
+                            <th style="text-align: left; width: 120px;">مجموع بستانکار (ریال)</th>
+                            <th style="text-align: left; width: 125px;">مانده حساب (ریال)</th>
+                            <th style="text-align: center; width: 145px;">راس و تاخیر (FIFO)</th>
+                            <th style="width: 62px; text-align: center;">تشخیص</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -1742,7 +1777,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
                             const ag = trazAging[codeStr];
                             const isBed = (row.balance || 0) > 0;
                             const rasText = !ag 
-                                ? 'در حال استعلام' 
+                                ? '—' 
                                 : ag.status === 'settled' 
                                 ? 'تسویه شده' 
                                 : `${ag.daysOverdue} روز ${ag.weightedDateJalali && ag.weightedDateJalali !== '---' ? `(${ag.weightedDateJalali})` : ''}`;
@@ -1757,28 +1792,29 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
 
                             return `
                                 <tr>
-                                    <td style="text-align: center;">${idx + 1}</td>
-                                    <td style="text-align: center; font-family: monospace;">${row.code}</td>
-                                    <td style="font-weight: 600;">${row.name}</td>
-                                    <td class="num">${formatMoney(row.bed || 0)}</td>
-                                    <td class="num">${formatMoney(row.bes || 0)}</td>
-                                    <td class="num" style="font-weight: bold; color: ${isBed ? '#be123c' : '#047857'};">${formatMoney(Math.abs(row.balance))}</td>
-                                    <td style="text-align: center; font-weight: bold; color: ${rasColor}; font-size: 10.5px;">${rasText}</td>
-                                    <td style="text-align: center; font-weight: bold; color: ${isBed ? '#be123c' : '#047857'};">${isBed ? 'بدهکار' : (row.balance < 0 ? 'بستانکار' : 'تسویه')}</td>
+                                    <td style="text-align: center; color: #64748b;">${idx + 1}</td>
+                                    <td style="text-align: center; font-family: monospace; font-weight: 700;">${row.code}</td>
+                                    <td style="font-weight: 700;">${row.name}</td>
+                                    <td class="num ${(row.bed || 0) === 0 ? 'muted' : ''}">${formatMoney(row.bed || 0)}</td>
+                                    <td class="num ${(row.bes || 0) === 0 ? 'muted' : ''}">${formatMoney(row.bes || 0)}</td>
+                                    <td class="num" style="font-weight: 900; color: ${isBed ? '#be123c' : '#047857'};">${formatMoney(Math.abs(row.balance))}</td>
+                                    <td style="text-align: center; font-weight: 700; color: ${rasColor}; font-size: 9.5px;">${rasText}</td>
+                                    <td style="text-align: center; font-weight: 800; color: ${isBed ? '#be123c' : (row.balance < 0 ? '#047857' : '#64748b')};">${isBed ? 'بدهکار' : (row.balance < 0 ? 'بستانکار' : 'تسویه')}</td>
                                 </tr>
                             `;
                         }).join('')}
-                        <tr class="total">
-                            <td colspan="3" style="text-align: right;">جمع کل (${sortedList.length} حساب):</td>
+                        <tr class="total-row">
+                            <td colspan="3" style="text-align: right;">جمع کل (${totalCount.toLocaleString('fa-IR')} حساب):</td>
                             <td class="num">${formatMoney(totalBed)}</td>
                             <td class="num">${formatMoney(totalBes)}</td>
-                            <td class="num" style="font-weight: bold;">${formatMoney(Math.abs(totalBal))} ${totalBal > 0 ? '(بدهکار)' : (totalBal < 0 ? '(بستانکار)' : '')}</td>
-                            <td colspan="2" style="text-align: center; font-size: 10px; color: #475569;">محاسبه خودکار راس بر اساس متد FIFO سایان</td>
+                            <td class="num">${formatMoney(Math.abs(totalBal))}</td>
+                            <td style="text-align: center; font-size: 9.5px; color: #475569;">محاسبه راس بر اساس FIFO</td>
+                            <td style="text-align: center; color: ${totalBal > 0 ? '#be123c' : (totalBal < 0 ? '#047857' : '#0f172a')};">${netLabel}</td>
                         </tr>
                     </tbody>
                 </table>
                 <div class="footer">
-                    <p>سیستم گزارشات حسابداری یکپارچه سایان ERP • تولید گزارش رسمی و راس‌گیری زنده</p>
+                    گزارش تراز و وضعیت مانده حساب اشخاص · استخراج زنده از پایگاه‌داده حسابداری سایان ERP
                 </div>
             </body>
             </html>
@@ -2218,33 +2254,44 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
     const handlePrintStatement = (returnHtml: boolean = false) => {
         if (filteredStatementData.length === 0) return;
 
-        const tafsiliInfo = tafsilis.find(t => t.Code === selectedTafsili);
-        const name = tafsiliInfo ? tafsiliInfo.Name : selectedTafsili;
-        
+        const targetCode = modalTafsiliCode || selectedTafsili;
+        const tafsiliInfo = tafsilis.find(t => t.Code === targetCode);
+        const name = modalTafsiliName || tafsiliInfo?.Name || targetCode || 'شخص';
+
+        const totalBed = filteredStatementData.reduce((sum, r) => sum + (Number(r.bed) || 0), 0);
+        const totalBes = filteredStatementData.reduce((sum, r) => sum + (Number(r.bes) || 0), 0);
+        const finalBalance = Number(filteredStatementData[filteredStatementData.length - 1]?.balance || 0);
+        const finalAbs = Math.abs(finalBalance);
+        const finalStatusLabel = finalBalance > 0 ? 'بدهکار' : (finalBalance < 0 ? 'بستانکار' : 'تسویه شده');
+        const finalStatusColor = finalBalance > 0 ? '#be123c' : (finalBalance < 0 ? '#047857' : '#334155');
+        const printDateStr = formatDateToJalali(new Date().toISOString());
+
         const hasCheques = guaranteeCheques.length > 0;
         const chequesSectionHtml = hasCheques ? `
-            <div style="margin-top: 40px; border-top: 2px dashed #cbd5e1; padding-top: 20px;">
-                <h2 style="font-size: 13px; margin-bottom: 12px; color: #1e293b; font-family: 'Tahoma', sans-serif;">لیست چک‌های تضمینی و تعهدات مرتبط</h2>
+            <div style="margin-top: 18px; padding-top: 12px; border-top: 1.5px solid #cbd5e1;">
+                <h2 style="font-size: 12px; font-weight: 900; margin: 0 0 8px 0; color: #0f172a; break-after: avoid; page-break-after: avoid;">
+                    لیست چک‌های تضمینی و تعهدات مرتبط (${guaranteeCheques.length.toLocaleString('fa-IR')} فقره)
+                </h2>
                 <table>
                     <thead>
                         <tr>
-                            <th style="background-color: #fef3c7; color: #92400e;">ردیف</th>
-                            <th style="background-color: #fef3c7; color: #92400e;">تاریخ</th>
-                            <th style="background-color: #fef3c7; color: #92400e;">شماره سند</th>
-                            <th style="background-color: #fef3c7; color: #92400e;">سرفصل معین</th>
-                            <th style="background-color: #fef3c7; color: #92400e;">شرح آرتیکل</th>
-                            <th style="background-color: #fef3c7; color: #92400e;">مبلغ تضمین (ریال)</th>
+                            <th style="width: 34px; text-align: center; background-color: #78350f !important; border-color: #78350f !important;">ردیف</th>
+                            <th style="width: 72px; text-align: center; background-color: #78350f !important; border-color: #78350f !important;">تاریخ</th>
+                            <th style="width: 62px; text-align: center; background-color: #78350f !important; border-color: #78350f !important;">شماره سند</th>
+                            <th style="width: 125px; background-color: #78350f !important; border-color: #78350f !important;">سرفصل معین</th>
+                            <th style="background-color: #78350f !important; border-color: #78350f !important;">شرح آرتیکل</th>
+                            <th style="width: 110px; text-align: left; background-color: #78350f !important; border-color: #78350f !important;">مبلغ تضمین (ریال)</th>
                         </tr>
                     </thead>
                     <tbody>
                         ${guaranteeCheques.map((row, idx) => `
                             <tr>
-                                <td>${idx + 1}</td>
-                                <td>${formatDateToJalali(row.Date)}</td>
-                                <td>${row.SanadNo}</td>
-                                <td>${row.MoeinGroup && row.MoeinParent && row.MoeinCode ? `${row.MoeinGroup}${row.MoeinParent}${row.MoeinCode} - ${row.MoeinName || 'سایر'}` : '-'}</td>
-                                <td>${row.Description || ''}</td>
-                                <td>${formatMoney(row.bed > 0 ? row.bed : row.bes)}</td>
+                                <td style="text-align: center; color: #64748b;">${idx + 1}</td>
+                                <td style="text-align: center; font-family: monospace; direction: ltr;">${formatDateToJalali(row.Date)}</td>
+                                <td style="text-align: center; font-family: monospace; font-weight: 700;">${row.SanadNo}</td>
+                                <td style="font-size: 9px; color: #334155;">${row.MoeinGroup && row.MoeinParent && row.MoeinCode ? `${row.MoeinGroup}${row.MoeinParent}${row.MoeinCode} - ${row.MoeinName || 'سایر'}` : '—'}</td>
+                                <td>${row.Description || '—'}</td>
+                                <td class="num" style="font-weight: 800;">${formatMoney(row.bed > 0 ? row.bed : row.bes)}</td>
                             </tr>
                         `).join('')}
                     </tbody>
@@ -2256,60 +2303,124 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             <html dir="rtl" lang="fa">
             <head>
                 <meta charset="utf-8">
-                <title>ریز صورتحساب - ${name}</title>
+                <title>صورتحساب تفصیلی - ${name}</title>
                 <style>
-                    @page { margin: 7mm 8mm; }
-                    * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
-                    body { font-family: 'Tahoma', sans-serif; padding: 15px; background: #fff; color: #000000; font-weight: bold; }
-                    .header { border-bottom: 2.5px solid #000000; padding-bottom: 10px; margin-bottom: 20px; color: #000000; }
-                    .header h1 { font-size: 18px; margin: 0; font-weight: 900; color: #000000; }
-                    table { width: 100%; border-collapse: collapse; border: 2px solid #000000; }
-                    th, td { border: 1.2px solid #000000 !important; padding: 8px 10px; text-align: right; font-size: 11px; color: #000000; font-weight: bold; }
-                    th { background-color: #e2e8f0 !important; color: #000000 !important; font-weight: 900; border: 1.5px solid #000000 !important; }
-                    .total { font-weight: 900; background: #cbd5e1 !important; color: #000000 !important; border-top: 2px solid #000000 !important; }
+                    @page { size: A4 portrait; margin: 9mm 8mm 13mm 8mm; }
+                    * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+                    body { font-family: 'Vazirmatn', 'Tahoma', sans-serif; padding: 0; margin: 0; background: #ffffff; color: #0f172a; direction: rtl; font-size: 10px; line-height: 1.5; }
+                    .doc-header { border-top: 3px solid #0f172a; border-bottom: 1.5px solid #cbd5e1; padding: 10px 4px 12px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: flex-end; gap: 14px; }
+                    .brand-kicker { font-size: 9.5px; color: #475569; font-weight: 700; margin-bottom: 3px; }
+                    .doc-title { font-size: 16px; margin: 0; font-weight: 900; color: #0f172a; letter-spacing: -0.01em; }
+                    .person-line { font-size: 12px; font-weight: 800; color: #1e293b; margin-top: 5px; }
+                    .code-inline { font-family: 'Tahoma', monospace; color: #334155; font-weight: 700; }
+                    .doc-meta-right { text-align: left; font-size: 9.5px; color: #334155; font-weight: 600; line-height: 1.7; white-space: nowrap; }
+                    .kpi-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; break-inside: avoid; page-break-inside: avoid; }
+                    .kpi-box { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 7px 9px; }
+                    .kpi-label { font-size: 8.5px; color: #64748b; font-weight: 700; margin-bottom: 2px; }
+                    .kpi-val { font-size: 11.5px; font-weight: 900; color: #0f172a; font-variant-numeric: tabular-nums; }
+                    .kpi-sub { font-size: 8.5px; font-weight: 700; margin-top: 1px; }
+                    table { width: 100%; border-collapse: collapse; border: 1px solid #94a3b8; font-size: 9.5px; }
+                    thead { display: table-header-group; }
+                    tfoot { display: table-footer-group; }
+                    tr { break-inside: avoid; page-break-inside: avoid; }
+                    th, td { border: 1px solid #cbd5e1; padding: 5px 6px; text-align: right; color: #0f172a; vertical-align: middle; }
+                    th { background-color: #0f172a !important; color: #ffffff !important; font-weight: 800; font-size: 9.5px; border-color: #1e293b !important; }
+                    tbody tr:nth-child(even) { background-color: #f8fafc; }
+                    .total-row td { font-weight: 900; background: #e2e8f0 !important; color: #0f172a !important; border-top: 2px solid #0f172a !important; padding: 7px 6px; font-size: 10px; }
+                    .num { text-align: left; font-family: 'Tahoma', monospace; font-variant-numeric: tabular-nums; direction: ltr; font-weight: 700; white-space: nowrap; }
+                    .muted { color: #94a3b8; font-weight: 500; }
+                    .desc-cell { line-height: 1.45; color: #1e293b; }
+                    .moein-cell { font-size: 8.5px; color: #475569; line-height: 1.35; }
+                    .bal-cell { text-align: left; font-family: 'Tahoma', monospace; font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 800; }
+                    .bal-tag { font-family: 'Vazirmatn', 'Tahoma', sans-serif; font-size: 8.5px; font-weight: 800; margin-right: 3px; }
+                    .footer-note { margin-top: 14px; padding-top: 8px; border-top: 1px solid #e2e8f0; display: flex; justify-content: space-between; font-size: 9px; color: #64748b; }
                 </style>
             </head>
             <body>
-                <div class="header">
-                    <h1>ریز صورتحساب تراکنش‌ها</h1>
-                    <p>شخص: <strong>${name} (کد: ${selectedTafsili})</strong></p>
-                    <p>بازه گزارش: از ${formatDateToJalali(dateFrom)} تا ${formatDateToJalali(dateTo)}</p>
+                <div class="doc-header">
+                    <div>
+                        <div class="brand-kicker">شرکت تولیدی صنعتی لپان بافت · سیستم جامع حسابداری سایان ERP</div>
+                        <h1 class="doc-title">صورتحساب تفصیلی و ریز گردش حساب</h1>
+                        <div class="person-line">طرف حساب: ${name} <span class="code-inline">(کد تفصیلی: ${targetCode || '—'})</span></div>
+                    </div>
+                    <div class="doc-meta-right">
+                        <div>بازه گزارش: <strong dir="ltr">${formatDateToJalali(dateFrom)}</strong> تا <strong dir="ltr">${formatDateToJalali(dateTo)}</strong></div>
+                        <div>تاریخ صدور: <span dir="ltr">${printDateStr}</span></div>
+                        <div>تعداد اقلام: <strong>${filteredStatementData.length.toLocaleString('fa-IR')}</strong> آرتیکل</div>
+                    </div>
                 </div>
+
+                <div class="kpi-grid">
+                    <div class="kpi-box">
+                        <div class="kpi-label">جمع کل بدهکار (ریال)</div>
+                        <div class="kpi-val" style="color:#991b1b;">${formatMoney(totalBed)}</div>
+                    </div>
+                    <div class="kpi-box">
+                        <div class="kpi-label">جمع کل بستانکار (ریال)</div>
+                        <div class="kpi-val" style="color:#065f46;">${formatMoney(totalBes)}</div>
+                    </div>
+                    <div class="kpi-box">
+                        <div class="kpi-label">مانده نهایی حساب (ریال)</div>
+                        <div class="kpi-val" style="color:${finalStatusColor};">${formatMoney(finalAbs)}</div>
+                        <div class="kpi-sub" style="color:${finalStatusColor};">وضعیت: ${finalStatusLabel}</div>
+                    </div>
+                    <div class="kpi-box">
+                        <div class="kpi-label">خلاصه اسناد</div>
+                        <div class="kpi-val">${filteredStatementData.length.toLocaleString('fa-IR')} آرتیکل</div>
+                        ${hasCheques ? `<div class="kpi-sub" style="color:#b45309;">${guaranteeCheques.length.toLocaleString('fa-IR')} فقره چک تضمینی</div>` : '<div class="kpi-sub" style="color:#64748b;">تراز لحظه‌ای سایان</div>'}
+                    </div>
+                </div>
+
                 <table>
                     <thead>
                         <tr>
-                            <th>ردیف</th>
-                            <th>تاریخ</th>
-                            <th>شماره سند</th>
-                            <th>سرفصل معین</th>
+                            <th style="width: 30px; text-align: center;">ردیف</th>
+                            <th style="width: 68px; text-align: center;">تاریخ</th>
+                            <th style="width: 56px; text-align: center;">سند</th>
+                            <th style="width: 112px;">سرفصل معین</th>
                             <th>شرح تراکنش</th>
-                            <th>بدهکار (ریال)</th>
-                            <th>بستانکار (ریال)</th>
-                            <th>مانده (ریال)</th>
+                            <th style="width: 88px; text-align: left;">بدهکار (ریال)</th>
+                            <th style="width: 88px; text-align: left;">بستانکار (ریال)</th>
+                            <th style="width: 118px; text-align: left;">مانده (ریال)</th>
                         </tr>
                     </thead>
                     <tbody>
-                        ${filteredStatementData.map((row, idx) => `
-                            <tr>
-                                <td>${idx + 1}</td>
-                                <td>${formatDateToJalali(row.Date)}</td>
-                                <td>${row.SanadNo}</td>
-                                <td>${row.MoeinGroup && row.MoeinParent && row.MoeinCode ? `${row.MoeinGroup}${row.MoeinParent}${row.MoeinCode} - ${row.MoeinName || 'سایر'}` : '-'}</td>
-                                <td>${row.Description || ''}</td>
-                                <td>${row.bed > 0 ? formatMoney(row.bed) : '۰'}</td>
-                                <td>${row.bes > 0 ? formatMoney(row.bes) : '۰'}</td>
-                                <td>${formatMoney(row.balance)} (${row.balance > 0 ? 'بدهکار' : row.balance < 0 ? 'بستانکار' : 'بی‌حساب'})</td>
-                            </tr>
-                        `).join('')}
-                        <tr class="total">
-                            <td colspan="5" style="text-align: left;">جمع کل:</td>
-                            <td>${formatMoney(filteredStatementData.reduce((sum, r) => sum + r.bed, 0))}</td>
-                            <td>${formatMoney(filteredStatementData.reduce((sum, r) => sum + r.bes, 0))}</td>
-                            <td>${formatMoney(filteredStatementData[filteredStatementData.length - 1]?.balance || 0)}</td>
+                        ${filteredStatementData.map((row, idx) => {
+                            const rowBal = Number(row.balance) || 0;
+                            const rowStatus = rowBal > 0 ? 'بدهکار' : rowBal < 0 ? 'بستانکار' : 'تسویه';
+                            const rowColor = rowBal > 0 ? '#be123c' : rowBal < 0 ? '#047857' : '#64748b';
+                            return `
+                                <tr>
+                                    <td style="text-align: center; color: #64748b;">${idx + 1}</td>
+                                    <td style="text-align: center; font-family: monospace; direction: ltr; white-space: nowrap;">${formatDateToJalali(row.Date)}</td>
+                                    <td style="text-align: center; font-family: monospace; font-weight: 700;">${row.SanadNo}</td>
+                                    <td class="moein-cell">${row.MoeinGroup && row.MoeinParent && row.MoeinCode ? `${row.MoeinGroup}${row.MoeinParent}${row.MoeinCode} - ${row.MoeinName || 'سایر'}` : (row.MoeinName || '—')}</td>
+                                    <td class="desc-cell">${row.Description || '—'}</td>
+                                    <td class="num ${row.bed > 0 ? '' : 'muted'}">${row.bed > 0 ? formatMoney(row.bed) : '۰'}</td>
+                                    <td class="num ${row.bes > 0 ? '' : 'muted'}">${row.bes > 0 ? formatMoney(row.bes) : '۰'}</td>
+                                    <td class="bal-cell" style="color: ${rowColor};">
+                                        <span dir="ltr">${formatMoney(Math.abs(rowBal))}</span>
+                                        <span class="bal-tag">(${rowStatus})</span>
+                                    </td>
+                                </tr>
+                            `;
+                        }).join('')}
+                        <tr class="total-row">
+                            <td colspan="5" style="text-align: left;">جمع کل گردش و مانده نهایی:</td>
+                            <td class="num">${formatMoney(totalBed)}</td>
+                            <td class="num">${formatMoney(totalBes)}</td>
+                            <td class="bal-cell" style="color: ${finalStatusColor};">
+                                <span dir="ltr">${formatMoney(finalAbs)}</span>
+                                <span class="bal-tag">(${finalStatusLabel})</span>
+                            </td>
                         </tr>
                     </tbody>
                 </table>
                 ${chequesSectionHtml}
+                <div class="footer-note">
+                    <span>استخراج مستقیم از اسناد حسابداری سیستم مالی سایان ERP</span>
+                    <span>مانده نهایی: ${formatMoney(finalAbs)} ریال (${finalStatusLabel})</span>
+                </div>
             </body>
             </html>
         `;
@@ -2318,7 +2429,7 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             return docHtml;
         }
 
-        void exportReportHtmlSmart(docHtml, `Sayan_Statement_${selectedTafsili || 'Person'}_${Date.now()}.pdf`, 'auto');
+        void exportReportHtmlSmart(docHtml, `Sayan_Statement_${targetCode || 'Person'}_${Date.now()}.pdf`, 'portrait');
     };
 
     const handleShareStatementToChat = async () => {
@@ -2337,17 +2448,47 @@ export default function AccountingReports({ currentUser, settings, onNavigateToC
             const htmlContent = handlePrintStatement(true) as unknown as string;
             if (!htmlContent) throw new Error('خطا در آماده‌سازی قالب صورتحساب');
 
-            const blob = await generatePdfFromHtml(htmlContent, pdfFilename);
-            if (!blob) throw new Error('تولید PDF صورتحساب ناموفق بود');
+            let attachmentResult: { fileName: string; url: string } | null = null;
+            try {
+                const token = getAuthToken();
+                const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+                if (token) headers['Authorization'] = `Bearer ${token}`;
+                const renderRes = await fetch(getEffectiveApiUrl('/api/render-html-to-pdf'), {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                        html: htmlContent,
+                        filename: pdfFilename,
+                        landscape: false,
+                        orientation: 'portrait'
+                    })
+                });
+                if (renderRes.ok) {
+                    const renderData = await renderRes.json();
+                    if (renderData?.url) {
+                        attachmentResult = {
+                            fileName: renderData.fileName || pdfFilename,
+                            url: renderData.url
+                        };
+                    }
+                }
+            } catch (serverRenderErr) {
+                console.warn('Server Puppeteer statement PDF render failed, falling back to generatePdfFromHtml:', serverRenderErr);
+            }
 
-            const file = new File([blob], pdfFilename, { type: 'application/pdf' });
-            const result = await uploadFileChunked(file, () => {});
+            if (!attachmentResult) {
+                const blob = await generatePdfFromHtml(htmlContent, pdfFilename, { orientation: 'portrait' });
+                if (!blob) throw new Error('تولید PDF صورتحساب ناموفق بود');
+                const file = new File([blob], pdfFilename, { type: 'application/pdf' });
+                const uploaded = await uploadFileChunked(file, () => {});
+                attachmentResult = { fileName: uploaded.fileName, url: uploaded.url };
+            }
 
             const finalBal = filteredStatementData[filteredStatementData.length - 1]?.balance || 0;
-            const balLabel = finalBal > 0 ? `${formatMoney(finalBal)} ریال (بدهکار)` : (finalBal < 0 ? `${formatMoney(Math.abs(finalBal))} ریال (بستانکار)` : 'بی‌حساب (صفر)');
+            const balLabel = finalBal > 0 ? `${formatMoney(finalBal)} ریال (بدهکار)` : (finalBal < 0 ? `${formatMoney(Math.abs(finalBal))} ریال (بستانکار)` : 'تسویه (صفر)');
             const text = `📄 صورتحساب ریز گردش حساب سایان ERP\n👤 شخص: ${personName} (کد: ${personCode})\n📅 بازه زمانی: ${dateFrom} تا ${dateTo}\n💰 مانده نهایی: ${balLabel}\n🔢 تعداد تراکنش‌ها: ${filteredStatementData.length.toLocaleString('fa-IR')} آرتیکل\n📄 فایل PDF رسمی صورتحساب پیوست گردید.`;
 
-            setSendToChatAttachment({ fileName: result.fileName, url: result.url });
+            setSendToChatAttachment(attachmentResult);
             setSendToChatDefaultMsg(text);
             toast.success('فایل PDF صورتحساب با موفقیت ایجاد شد', { id: loadingToast });
             setSendToChatOpen(true);
