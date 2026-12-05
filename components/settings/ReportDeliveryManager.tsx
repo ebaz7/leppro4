@@ -30,6 +30,10 @@ export interface ReportDeliveryJob {
   includeAiAnalysis?: boolean;
   enabled: boolean;
   lastRunAt?: string;
+  lastRunStatus?: 'success' | 'error';
+  lastRunError?: string;
+  lastSentCount?: number;
+  lastTargetCount?: number;
   nextRunAt?: string;
   createdAt?: string;
 }
@@ -130,13 +134,14 @@ export const ReportDeliveryManager: React.FC = () => {
 
   const handleOpenEditModal = (job: ReportDeliveryJob) => {
     const timeVal = job.sendTime || (job.sendHour !== undefined ? `${String(job.sendHour).padStart(2, '0')}:${String(job.sendMinute || 0).padStart(2, '0')}` : '19:00');
+    const hasPerPlatform = Boolean(job.telegramGroup?.trim() || job.baleGroup?.trim() || job.whatsappGroup?.trim());
     setEditingJob({
       ...job,
       comparisonPeriod: job.comparisonPeriod || 'yesterday_vs_last_year',
       sendTime: timeVal,
-      telegramGroup: job.telegramGroup || (job.botPlatforms?.includes('telegram') ? job.destinationGroup || '' : ''),
-      baleGroup: job.baleGroup || (job.botPlatforms?.includes('bale') ? job.destinationGroup || '' : ''),
-      whatsappGroup: job.whatsappGroup || (job.botPlatforms?.includes('whatsapp') ? job.destinationGroup || '' : ''),
+      telegramGroup: job.telegramGroup || (!hasPerPlatform && job.botPlatforms?.includes('telegram') ? job.destinationGroup || '' : ''),
+      baleGroup: job.baleGroup || (!hasPerPlatform && job.botPlatforms?.includes('bale') ? job.destinationGroup || '' : ''),
+      whatsappGroup: job.whatsappGroup || (!hasPerPlatform && job.botPlatforms?.includes('whatsapp') ? job.destinationGroup || '' : ''),
     });
     setIsModalOpen(true);
   };
@@ -162,10 +167,19 @@ export const ReportDeliveryManager: React.FC = () => {
     let cronPattern = editingJob.cronExpression || '0 19 * * *';
 
     if (editingJob.sendTime && editingJob.sendTime.includes(':')) {
-      const parts = editingJob.sendTime.split(':').map(x => parseInt(x, 10) || 0);
-      sendHour = parts[0];
-      sendMinute = parts[1];
-      cronPattern = `${sendMinute} ${sendHour} * * *`;
+      const normalized = editingJob.sendTime
+        .replace(/[۰-۹]/g, (d) => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+        .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+      const parts = normalized.split(':').map(x => parseInt(x, 10) || 0);
+      sendHour = Math.min(23, Math.max(0, parts[0] || 0));
+      sendMinute = Math.min(59, Math.max(0, parts[1] || 0));
+      if (editingJob.scheduleType === 'weekly') {
+        cronPattern = `${sendMinute} ${sendHour} * * 6`;
+      } else if (editingJob.scheduleType === 'monthly') {
+        cronPattern = `${sendMinute} ${sendHour} 1 * *`;
+      } else {
+        cronPattern = `${sendMinute} ${sendHour} * * *`;
+      }
     }
 
     const payload = {
@@ -176,7 +190,7 @@ export const ReportDeliveryManager: React.FC = () => {
       telegramGroup: tg,
       baleGroup: bale,
       whatsappGroup: wa,
-      destinationGroup: tg || bale || wa || dest
+      destinationGroup: (tg || bale || wa) ? '' : dest
     };
 
     try {
@@ -304,7 +318,13 @@ export const ReportDeliveryManager: React.FC = () => {
                   <span className="flex items-center gap-1 bg-blue-50 text-blue-800 font-bold px-2.5 py-1 rounded-xl border border-blue-200">
                     <Clock size={14} className="text-blue-600" />
                     <span>
-                      {job.scheduleType === 'cron' ? `کرون: ${job.cronExpression}` : `⏰ ساعت ارسال: ${job.sendTime || '19:00'} (به وقت تهران)`}
+                      {job.scheduleType === 'cron'
+                        ? `کرون: ${job.cronExpression}`
+                        : job.scheduleType === 'weekly'
+                        ? `📅 هفتگی (شنبه‌ها ساعت ${job.sendTime || '19:00'} تهران)`
+                        : job.scheduleType === 'monthly'
+                        ? `🗓️ ماهانه (یکم ماه ساعت ${job.sendTime || '19:00'} تهران)`
+                        : `⏰ ساعت ارسال روزانه: ${job.sendTime || '19:00'} (تهران)`}
                     </span>
                   </span>
 
@@ -340,9 +360,17 @@ export const ReportDeliveryManager: React.FC = () => {
                   {job.includeAiAnalysis && <span className="px-1.5 py-0.2 bg-indigo-50 text-indigo-700 rounded font-bold border border-indigo-300 flex items-center gap-0.5">✨ هوش مصنوعی</span>}
                   
                   {job.lastRunAt && (
-                    <span className="mr-auto font-mono text-slate-500">آخرین اجرا: {job.lastRunAt}</span>
+                    <span className={`mr-auto font-mono px-2 py-0.5 rounded-md border ${job.lastRunStatus === 'error' ? 'bg-rose-50 text-rose-700 border-rose-200' : 'bg-emerald-50 text-emerald-700 border-emerald-200'}`}>
+                      {job.lastRunStatus === 'error' ? '⚠️ خطا در آخرین اجرا: ' : '✅ آخرین ارسال: '}{job.lastRunAt}
+                    </span>
                   )}
                 </div>
+                {job.lastRunStatus === 'error' && job.lastRunError && (
+                  <div className="mt-1.5 px-2.5 py-1.5 bg-rose-50 border border-rose-200 rounded-xl text-[11px] font-bold text-rose-700 flex items-start gap-1.5">
+                    <AlertCircle size={14} className="shrink-0 mt-0.5" />
+                    <span>{job.lastRunError}</span>
+                  </div>
+                )}
               </div>
 
               {/* ACTION BUTTONS */}

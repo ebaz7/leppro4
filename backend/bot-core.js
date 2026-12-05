@@ -1873,9 +1873,9 @@ export const runDailyReport = async (platform, chatId, dateStr, sendFn, sendDocF
         (platform === 'whatsapp' && matchesId(chatId, settings.botBijakGroupIdWhatsApp));
 
     const isKnownLogistics = 
-        (platform === 'telegram' && (matchesId(chatId, settings.exitPermitNotificationTelegramId) || matchesId(chatId, settings.botSecurityGroupId) || matchesId(chatId, g1.telegramId) || matchesId(chatId, g2.telegramId) || matchesId(chatId, g3.telegramId) || matchesId(chatId, settings.dailyExitReportDedicatedTelegramId))) ||
-        (platform === 'bale' && (matchesId(chatId, settings.exitPermitNotificationBaleId) || matchesId(chatId, g1.baleId) || matchesId(chatId, g2.baleId) || matchesId(chatId, g3.baleId) || matchesId(chatId, settings.dailyExitReportDedicatedBaleId))) ||
-        (platform === 'whatsapp' && (matchesId(chatId, settings.exitPermitNotificationGroup) || matchesId(chatId, g1.groupId) || matchesId(chatId, g2.groupId) || matchesId(chatId, g3.groupId) || matchesId(chatId, settings.dailyExitReportDedicatedWhatsAppId)));
+        (platform === 'telegram' && (matchesId(chatId, settings.exitPermitNotificationTelegramId) || matchesId(chatId, settings.botSecurityGroupId) || matchesId(chatId, g1.telegramId || g1.telegramGroupId) || matchesId(chatId, g2.telegramId || g2.telegramGroupId) || matchesId(chatId, g3.telegramId || g3.telegramGroupId) || matchesId(chatId, settings.dailyExitReportDedicatedTelegramId))) ||
+        (platform === 'bale' && (matchesId(chatId, settings.exitPermitNotificationBaleId) || matchesId(chatId, g1.baleId || g1.baleGroupId) || matchesId(chatId, g2.baleId || g2.baleGroupId) || matchesId(chatId, g3.baleId || g3.baleGroupId) || matchesId(chatId, settings.dailyExitReportDedicatedBaleId))) ||
+        (platform === 'whatsapp' && (matchesId(chatId, settings.exitPermitNotificationGroup) || matchesId(chatId, g1.groupId || g1.whatsappGroupId) || matchesId(chatId, g2.groupId || g2.whatsappGroupId) || matchesId(chatId, g3.groupId || g3.whatsappGroupId) || matchesId(chatId, settings.dailyExitReportDedicatedWhatsAppId)));
 
     const isRecognized = isKnownAccounting || isKnownBijak || isKnownLogistics;
 
@@ -8676,7 +8676,7 @@ export const sendTreasuryChequesReport = async (db, customTargets = null, select
     }
 
     if (targets.length === 0) {
-        // Resolve Telegram target independently
+        // Resolve Telegram target independently (strictly treasury / accounting / management report channels — never leak to gate/factory groups)
         const tgGroup = settings.chequeVaultTelegramGroupId || 
                         settings.botAccountingGroupIdTele || 
                         settings.botAccountingGroupId ||
@@ -8687,16 +8687,6 @@ export const sendTreasuryChequesReport = async (db, customTargets = null, select
                         settings.salesGroupId || 
                         settings.telegramReportsGroupId || 
                         settings.telegramGroupId || 
-                        settings.defaultWarehouseGroup ||
-                        settings.exitPermitNotificationGroup ||
-                        settings.exitPermitFirstGroupConfig?.telegramGroupId ||
-                        settings.exitPermitSecondGroupConfig?.telegramGroupId ||
-                        settings.exitPermitThirdGroupConfig?.telegramGroupId ||
-                        settings.purchaseTelegramGroup ||
-                        settings.productionTelegramGroupId ||
-                        settings.productionTelegramGroupId2 ||
-                        settings.botBijakGroupId ||
-                        settings.dailyExitReportDedicatedTelegramId ||
                         settings.telegramAdminId ||
                         settings.telegramChatId;
         if (tgGroup) targets.push({ platform: 'telegram', id: String(tgGroup).trim() });
@@ -8708,14 +8698,6 @@ export const sendTreasuryChequesReport = async (db, customTargets = null, select
                           settings.botDailySalesGroupIdBale || 
                           settings.baleReportsGroupId || 
                           settings.baleGroupId || 
-                          settings.dailyExitReportDedicatedBaleId ||
-                          settings.exitPermitFirstGroupConfig?.baleGroupId ||
-                          settings.exitPermitSecondGroupConfig?.baleGroupId ||
-                          settings.exitPermitThirdGroupConfig?.baleGroupId ||
-                          settings.purchaseBaleGroup ||
-                          settings.productionBaleGroupId ||
-                          settings.productionBaleGroupId2 ||
-                          settings.botBijakGroupIdBale ||
                           settings.baleChatId;
         if (baleGroup) targets.push({ platform: 'bale', id: String(baleGroup).trim() });
 
@@ -8723,17 +8705,10 @@ export const sendTreasuryChequesReport = async (db, customTargets = null, select
         const waGroup = settings.chequeVaultWhatsappGroupId || 
                         settings.botAccountingGroupIdWhatsApp ||
                         settings.dailySalesWhatsappGroupId || 
+                        settings.dailySalesWhatsAppGroupId ||
                         settings.botDailySalesGroupIdWhatsApp || 
                         settings.whatsappReportsGroupId || 
-                        settings.whatsappGroupId ||
-                        settings.dailyExitReportDedicatedWhatsappId ||
-                        settings.exitPermitFirstGroupConfig?.whatsappGroupId ||
-                        settings.exitPermitSecondGroupConfig?.whatsappGroupId ||
-                        settings.exitPermitThirdGroupConfig?.whatsappGroupId ||
-                        settings.purchaseWhatsappGroup ||
-                        settings.productionWhatsappGroupId ||
-                        settings.productionWhatsappGroupId2 ||
-                        settings.botBijakGroupIdWhatsApp;
+                        settings.whatsappGroupId;
         if (waGroup) targets.push({ platform: 'whatsapp', id: String(waGroup).trim() });
     }
 
@@ -8949,6 +8924,15 @@ export const sendTreasuryChequesReport = async (db, customTargets = null, select
                         cleanDesc.includes('کلر') ||
                         (cleanDesc.includes('بانک') && !cleanDesc.includes('صندوق') && !cleanDesc.includes('نزد صندوق'))
                     );
+
+                    const hasExplicitNotCashed =
+                        cleanDesc.includes('نزد صندوق') ||
+                        cleanDesc.includes('در صندوق') ||
+                        cleanDesc.includes('واگذار نشده') ||
+                        cleanDesc.includes('وصول نشده') ||
+                        cleanDesc.includes('دریافت شده') ||
+                        cleanDesc.includes('پشت نمره') ||
+                        cleanDesc.includes('در جریان');
 
                     isCashed = !isReturned && !isAtBank && (
                         statusType === '3' || statusType === '5' || statusType === '6' || statusType === '7' ||

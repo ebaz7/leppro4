@@ -1257,9 +1257,8 @@ const setupLegacyDailyReports = () => {
         }, 30 * 60 * 1000);
     }
 
-    // Schedule daily reports for 23:45 Tehran time
-    // Cron runs in UTC. Tehran is UTC+3:30. So 23:45 Tehran is 20:15 UTC.
-    cron.schedule('15 20 * * *', async () => {
+    // Schedule daily reports strictly for 23:45 Asia/Tehran regardless of host OS timezone
+    cron.schedule('45 23 * * *', async () => {
         console.log(">>> Running Automatic Daily Reports...");
         const db = getDb();
         const settings = db.settings || {};
@@ -1330,8 +1329,10 @@ const setupLegacyDailyReports = () => {
                 console.error(`[Cron] Failed to send daily report to ${target.id}:`, e.message);
             }
         }
+    }, {
+        timezone: 'Asia/Tehran'
     });
-}; // End of setupDailyReports
+}; // End of setupLegacyDailyReports
 
 // Helper to build Persian captioned production report
 const buildProductionCaption = (dateStr, totals, waste) => {
@@ -1577,13 +1578,21 @@ const collectBotTargets = (db, { category = 'all', platforms = ['telegram', 'bal
                 (category === 'accounting' && (job.module === 'accounting' || job.reportType === 'customer_balances' || job.reportType === 'cheque_alerts'));
 
             if (isMatch && Array.isArray(job.botPlatforms)) {
+                const hasPlatformSpecificGroups = Boolean(
+                    String(job.telegramGroup || '').trim() ||
+                    String(job.baleGroup || '').trim() ||
+                    String(job.whatsappGroup || '').trim()
+                );
+                const legacyDest = !hasPlatformSpecificGroups ? String(job.destinationGroup || '').trim() : '';
+                const isWaFormat = (val) => /^(\+98|98|09)\d{9}$/.test(val) || val.includes('@c.us') || val.includes('@g.us') || val.startsWith('wa_');
+
                 job.botPlatforms.forEach(plat => {
                     if (platforms.includes(plat)) {
                         let id = null;
-                        if (plat === 'telegram') id = job.telegramGroup || job.destinationGroup;
-                        else if (plat === 'bale') id = job.baleGroup || job.destinationGroup;
-                        else if (plat === 'whatsapp') id = job.whatsappGroup || job.destinationGroup;
-                        else id = job.destinationGroup;
+                        if (plat === 'telegram') id = job.telegramGroup || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '');
+                        else if (plat === 'bale') id = job.baleGroup || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '');
+                        else if (plat === 'whatsapp') id = job.whatsappGroup || (legacyDest && isWaFormat(legacyDest) ? legacyDest.replace(/^wa_/, '') : '');
+                        else id = legacyDest;
 
                         if (id) {
                             salesTargets.push({ platform: plat, id });
@@ -17056,14 +17065,34 @@ function setupDailyReports() {
         const db = getDb();
         if (!db.reportDeliveryJobs) db.reportDeliveryJobs = [];
         const settings = db.settings || {};
-        
-        // Seed initial default jobs if list is empty
+
+        const normalizeDigitsStr = (val) => String(val ?? '')
+            .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
+            .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+
+        const parseHourMinute = (timeStr, fallbackH = 19, fallbackM = 0) => {
+            const norm = normalizeDigitsStr(timeStr).trim();
+            if (norm.includes(':')) {
+                const parts = norm.split(':');
+                const h = parseInt(parts[0], 10);
+                const m = parseInt(parts[1], 10);
+                if (!Number.isNaN(h) && !Number.isNaN(m)) {
+                    return [Math.min(23, Math.max(0, h)), Math.min(59, Math.max(0, m))];
+                }
+            }
+            return [Math.min(23, Math.max(0, fallbackH)), Math.min(59, Math.max(0, fallbackM))];
+        };
+
+        // Seed initial default jobs ONLY if list is completely empty
         if (db.reportDeliveryJobs.length === 0) {
             const defaultSalesTime = settings.dailySalesSendTime || '19:00';
-            const [dsh, dsm] = defaultSalesTime.split(':').map(x => parseInt(x, 10) || 0);
+            const [dsh, dsm] = parseHourMinute(defaultSalesTime, 19, 0);
 
             const defaultChequeTime = settings.chequeVaultSendTime || '09:00';
-            const [cqh, cqm] = defaultChequeTime.split(':').map(x => parseInt(x, 10) || 0);
+            const [cqh, cqm] = parseHourMinute(defaultChequeTime, 9, 0);
+
+            const whTime = settings.warehouseDailyAutoReportTime || '09:00';
+            const [whH, whM] = parseHourMinute(whTime, 9, 0);
 
             db.reportDeliveryJobs = [
                 {
@@ -17072,15 +17101,15 @@ function setupDailyReports() {
                     module: 'sales',
                     reportType: 'daily_sales',
                     botPlatforms: ['telegram', 'bale'],
-                    destinationGroup: settings.dailySalesTelegramGroupId || settings.telegramGroupId || '',
-                    telegramGroup: settings.dailySalesTelegramGroupId || '',
+                    destinationGroup: '',
+                    telegramGroup: settings.dailySalesTelegramGroupId || settings.telegramGroupId || '',
                     baleGroup: settings.dailySalesBaleGroupId || '',
-                    whatsappGroup: settings.dailySalesWhatsAppGroupId || '',
+                    whatsappGroup: settings.dailySalesWhatsAppGroupId || settings.dailySalesWhatsappGroupId || '',
                     scheduleType: 'daily_custom',
-                    sendTime: defaultSalesTime,
-                    sendHour: dsh || 19,
-                    sendMinute: dsm || 0,
-                    cronExpression: `${dsm || 0} ${dsh || 19} * * *`,
+                    sendTime: `${String(dsh).padStart(2, '0')}:${String(dsm).padStart(2, '0')}`,
+                    sendHour: dsh,
+                    sendMinute: dsm,
+                    cronExpression: `${dsm} ${dsh} * * *`,
                     attachPdf: true,
                     attachExcel: true,
                     attachImage: true,
@@ -17093,15 +17122,15 @@ function setupDailyReports() {
                     module: 'sales',
                     reportType: 'sales_comparison',
                     botPlatforms: ['telegram', 'bale'],
-                    destinationGroup: settings.dailySalesTelegramGroupId || settings.telegramGroupId || '',
-                    telegramGroup: settings.dailySalesTelegramGroupId || '',
+                    destinationGroup: '',
+                    telegramGroup: settings.dailySalesTelegramGroupId || settings.telegramGroupId || '',
                     baleGroup: settings.dailySalesBaleGroupId || '',
-                    whatsappGroup: settings.dailySalesWhatsAppGroupId || '',
+                    whatsappGroup: settings.dailySalesWhatsAppGroupId || settings.dailySalesWhatsappGroupId || '',
                     scheduleType: 'daily_custom',
-                    sendTime: defaultSalesTime,
-                    sendHour: dsh || 19,
-                    sendMinute: dsm || 0,
-                    cronExpression: `${dsm || 0} ${dsh || 19} * * *`,
+                    sendTime: `${String(dsh).padStart(2, '0')}:${String(dsm).padStart(2, '0')}`,
+                    sendHour: dsh,
+                    sendMinute: dsm,
+                    cronExpression: `${dsm} ${dsh} * * *`,
                     attachPdf: true,
                     attachExcel: true,
                     attachImage: true,
@@ -17114,152 +17143,90 @@ function setupDailyReports() {
                     module: 'accounting',
                     reportType: 'cheque_vault',
                     botPlatforms: ['telegram', 'bale'],
-                    destinationGroup: settings.chequeVaultTelegramGroupId || settings.botAccountingGroupIdTele || '',
-                    telegramGroup: settings.chequeVaultTelegramGroupId || '',
+                    destinationGroup: '',
+                    telegramGroup: settings.chequeVaultTelegramGroupId || settings.botAccountingGroupIdTele || '',
                     baleGroup: settings.chequeVaultBaleGroupId || '',
                     whatsappGroup: settings.chequeVaultWhatsappGroupId || '',
                     scheduleType: 'daily_custom',
-                    sendTime: defaultChequeTime,
-                    sendHour: cqh || 9,
-                    sendMinute: cqm || 0,
-                    cronExpression: `${cqm || 0} ${cqh || 9} * * *`,
+                    sendTime: `${String(cqh).padStart(2, '0')}:${String(cqm).padStart(2, '0')}`,
+                    sendHour: cqh,
+                    sendMinute: cqm,
+                    cronExpression: `${cqm} ${cqh} * * *`,
                     attachPdf: settings.chequeVaultAttachPdf ?? true,
                     attachExcel: settings.chequeVaultAttachExcel ?? true,
                     attachImage: false,
                     enabled: settings.chequeVaultAutoSendEnabled ?? true,
                     createdAt: new Date().toISOString()
+                },
+                {
+                    id: 'job_warehouse_overview_daily',
+                    title: 'گزارش پایش موجودی انبار، تراز وزنی و هشدار اقلام منفی',
+                    module: 'warehouse',
+                    reportType: 'warehouse_overview',
+                    botPlatforms: settings.warehouseDailyAutoReportPlatforms || ['telegram', 'bale'],
+                    destinationGroup: '',
+                    telegramGroup: settings.warehouseTelegramGroupId || '',
+                    baleGroup: settings.warehouseBaleGroupId || '',
+                    whatsappGroup: settings.warehouseWhatsappGroupId || '',
+                    scheduleType: 'daily_custom',
+                    sendTime: `${String(whH).padStart(2, '0')}:${String(whM).padStart(2, '0')}`,
+                    sendHour: whH,
+                    sendMinute: whM,
+                    cronExpression: `${whM} ${whH} * * *`,
+                    attachPdf: true,
+                    attachExcel: false,
+                    attachImage: false,
+                    enabled: settings.warehouseDailyAutoReportEnabled ?? false,
+                    createdAt: new Date().toISOString()
                 }
             ];
             saveDb(db);
         } else {
-            // Dynamically synchronize existing default jobs with the settings page fields
+            // Preserve user-configured reportDeliveryJobs as the single source of truth!
+            // Only perform non-destructive backfill when a default job has empty group IDs and legacy settings actually exist.
             let modified = false;
-            
-            const salesTime = settings.dailySalesSendTime || '19:00';
-            const [salesHour, salesMin] = salesTime.split(':').map(x => parseInt(x, 10) || 0);
 
-            const chequeTime = settings.chequeVaultSendTime || '09:00';
-            const [chequeHour, chequeMin] = chequeTime.split(':').map(x => parseInt(x, 10) || 0);
+            const backfillIfEmpty = (job, field, legacyVal) => {
+                if (!String(job[field] || '').trim() && String(legacyVal || '').trim()) {
+                    job[field] = String(legacyVal).trim();
+                    modified = true;
+                }
+            };
 
             db.reportDeliveryJobs.forEach(job => {
                 if (job.id === 'job_daily_sales_custom' || job.id === 'job_daily_comparison_custom') {
-                    if (job.sendTime !== salesTime || job.sendHour !== salesHour || job.sendMinute !== salesMin) {
-                        job.sendTime = salesTime;
-                        job.sendHour = salesHour;
-                        job.sendMinute = salesMin;
-                        job.cronExpression = `${salesMin} ${salesHour} * * *`;
-                        modified = true;
-                    }
-                    const salesEnabled = settings.dailySalesAutoSendEnabled ?? true;
-                    if (job.enabled !== salesEnabled) {
-                        job.enabled = salesEnabled;
-                        modified = true;
-                    }
-                    const tgGroup = settings.dailySalesTelegramGroupId || settings.telegramGroupId || '';
-                    if (job.telegramGroup !== tgGroup) {
-                        job.telegramGroup = tgGroup;
-                        modified = true;
-                    }
-                    const bGroup = settings.dailySalesBaleGroupId || '';
-                    if (job.baleGroup !== bGroup) {
-                        job.baleGroup = bGroup;
-                        modified = true;
-                    }
-                    const wGroup = settings.dailySalesWhatsAppGroupId || '';
-                    if (job.whatsappGroup !== wGroup) {
-                        job.whatsappGroup = wGroup;
-                        modified = true;
-                    }
+                    backfillIfEmpty(job, 'telegramGroup', settings.dailySalesTelegramGroupId || settings.telegramGroupId);
+                    backfillIfEmpty(job, 'baleGroup', settings.dailySalesBaleGroupId);
+                    backfillIfEmpty(job, 'whatsappGroup', settings.dailySalesWhatsAppGroupId || settings.dailySalesWhatsappGroupId);
                 } else if (job.id === 'job_cheques_treasury_vault') {
-                    if (job.sendTime !== chequeTime || job.sendHour !== chequeHour || job.sendMinute !== chequeMin) {
-                        job.sendTime = chequeTime;
-                        job.sendHour = chequeHour;
-                        job.sendMinute = chequeMin;
-                        job.cronExpression = `${chequeMin} ${chequeHour} * * *`;
-                        modified = true;
-                    }
-                    const chequesEnabled = settings.chequeVaultAutoSendEnabled ?? true;
-                    if (job.enabled !== chequesEnabled) {
-                        job.enabled = chequesEnabled;
-                        modified = true;
-                    }
-                    const tgGroup = settings.chequeVaultTelegramGroupId || settings.botAccountingGroupIdTele || '';
-                    if (job.telegramGroup !== tgGroup) {
-                        job.telegramGroup = tgGroup;
-                        modified = true;
-                    }
-                    const bGroup = settings.chequeVaultBaleGroupId || '';
-                    if (job.baleGroup !== bGroup) {
-                        job.baleGroup = bGroup;
-                        modified = true;
-                    }
-                    const wGroup = settings.chequeVaultWhatsappGroupId || '';
-                    if (job.whatsappGroup !== wGroup) {
-                        job.whatsappGroup = wGroup;
-                        modified = true;
-                    }
-                    const attachP = settings.chequeVaultAttachPdf ?? true;
-                    if (job.attachPdf !== attachP) {
-                        job.attachPdf = attachP;
-                        modified = true;
-                    }
-                    const attachE = settings.chequeVaultAttachExcel ?? true;
-                    if (job.attachExcel !== attachE) {
-                        job.attachExcel = attachE;
-                        modified = true;
-                    }
+                    backfillIfEmpty(job, 'telegramGroup', settings.chequeVaultTelegramGroupId || settings.botAccountingGroupIdTele);
+                    backfillIfEmpty(job, 'baleGroup', settings.chequeVaultBaleGroupId);
+                    backfillIfEmpty(job, 'whatsappGroup', settings.chequeVaultWhatsappGroupId);
                 } else if (job.id === 'job_warehouse_overview_daily') {
-                    const whTime = settings.warehouseDailyAutoReportTime || '09:00';
-                    const [whH, whM] = whTime.split(':').map(x => parseInt(x, 10) || 0);
-                    if (job.sendTime !== whTime || job.sendHour !== whH || job.sendMinute !== whM) {
-                        job.sendTime = whTime;
-                        job.sendHour = whH;
-                        job.sendMinute = whM;
-                        job.cronExpression = `${whM} ${whH} * * *`;
-                        modified = true;
-                    }
-                    const whEnabled = settings.warehouseDailyAutoReportEnabled ?? false;
-                    if (job.enabled !== whEnabled) {
-                        job.enabled = whEnabled;
-                        modified = true;
-                    }
-                    const whTg = settings.warehouseTelegramGroupId || '';
-                    if (job.telegramGroup !== whTg) {
-                        job.telegramGroup = whTg;
-                        modified = true;
-                    }
-                    const whBale = settings.warehouseBaleGroupId || '';
-                    if (job.baleGroup !== whBale) {
-                        job.baleGroup = whBale;
-                        modified = true;
-                    }
-                    const whWa = settings.warehouseWhatsappGroupId || '';
-                    if (job.whatsappGroup !== whWa) {
-                        job.whatsappGroup = whWa;
-                        modified = true;
-                    }
+                    backfillIfEmpty(job, 'telegramGroup', settings.warehouseTelegramGroupId);
+                    backfillIfEmpty(job, 'baleGroup', settings.warehouseBaleGroupId);
+                    backfillIfEmpty(job, 'whatsappGroup', settings.warehouseWhatsappGroupId);
                 }
             });
 
-            // Ensure warehouse job exists if enabled
             if (!db.reportDeliveryJobs.some(j => j.id === 'job_warehouse_overview_daily')) {
                 const whTime = settings.warehouseDailyAutoReportTime || '09:00';
-                const [whH, whM] = whTime.split(':').map(x => parseInt(x, 10) || 0);
+                const [whH, whM] = parseHourMinute(whTime, 9, 0);
                 db.reportDeliveryJobs.push({
                     id: 'job_warehouse_overview_daily',
                     title: 'گزارش پایش موجودی انبار، تراز وزنی و هشدار اقلام منفی',
                     module: 'warehouse',
                     reportType: 'warehouse_overview',
                     botPlatforms: settings.warehouseDailyAutoReportPlatforms || ['telegram', 'bale'],
-                    destinationGroup: settings.warehouseTelegramGroupId || '',
+                    destinationGroup: '',
                     telegramGroup: settings.warehouseTelegramGroupId || '',
                     baleGroup: settings.warehouseBaleGroupId || '',
                     whatsappGroup: settings.warehouseWhatsappGroupId || '',
                     scheduleType: 'daily_custom',
-                    sendTime: whTime,
-                    sendHour: whH || 9,
-                    sendMinute: whM || 0,
-                    cronExpression: `${whM || 0} ${whH || 9} * * *`,
+                    sendTime: `${String(whH).padStart(2, '0')}:${String(whM).padStart(2, '0')}`,
+                    sendHour: whH,
+                    sendMinute: whM,
+                    cronExpression: `${whM} ${whH} * * *`,
                     attachPdf: true,
                     attachExcel: false,
                     attachImage: false,
@@ -17278,33 +17245,52 @@ function setupDailyReports() {
         db.reportDeliveryJobs.forEach(job => {
             if (!job.enabled) return;
 
-            let cronPattern = '0 19 * * *';
+            let hour = 19;
+            let minute = 0;
 
-            // Check if exact sendHour and sendMinute or sendTime is configured
-            if (job.sendHour !== undefined && job.sendMinute !== undefined) {
-                cronPattern = `${parseInt(job.sendMinute, 10) || 0} ${parseInt(job.sendHour, 10) || 0} * * *`;
-            } else if (job.sendTime && typeof job.sendTime === 'string' && job.sendTime.includes(':')) {
-                const [h, m] = job.sendTime.split(':').map(x => parseInt(x, 10) || 0);
-                cronPattern = `${m} ${h} * * *`;
-            } else if (job.cronExpression && job.cronExpression.trim()) {
-                cronPattern = job.cronExpression.trim();
-            } else if (job.scheduleType === 'daily_1900' || job.scheduleType === 'daily_comp_1900') {
-                cronPattern = '0 19 * * *';
+            if (job.sendTime && typeof job.sendTime === 'string' && normalizeDigitsStr(job.sendTime).includes(':')) {
+                [hour, minute] = parseHourMinute(job.sendTime, 19, 0);
+            } else if (job.sendHour !== undefined && job.sendMinute !== undefined && !Number.isNaN(parseInt(job.sendHour, 10))) {
+                hour = Math.min(23, Math.max(0, parseInt(job.sendHour, 10) || 0));
+                minute = Math.min(59, Math.max(0, parseInt(job.sendMinute, 10) || 0));
+            }
+
+            let cronPattern = `${minute} ${hour} * * *`;
+
+            if (job.scheduleType === 'cron' && job.cronExpression && job.cronExpression.trim()) {
+                cronPattern = normalizeDigitsStr(job.cronExpression).trim();
             } else if (job.scheduleType === 'weekly') {
-                cronPattern = '0 19 * * 6'; // Saturday 19:00 Tehran
+                cronPattern = `${minute} ${hour} * * 6`; // Saturday in Asia/Tehran
             } else if (job.scheduleType === 'monthly') {
-                cronPattern = '0 19 1 * *'; // 1st of month 19:00 Tehran
+                cronPattern = `${minute} ${hour} 1 * *`; // 1st of month in Asia/Tehran
+            } else if ((job.scheduleType === 'daily_1900' || job.scheduleType === 'daily_comp_1900') && !job.sendTime && job.sendHour === undefined) {
+                cronPattern = '0 19 * * *';
+            } else if (job.scheduleType !== 'daily_custom' && !job.sendTime && job.sendHour === undefined && job.cronExpression && job.cronExpression.trim()) {
+                cronPattern = normalizeDigitsStr(job.cronExpression).trim();
+            }
+
+            if (!cron.validate(cronPattern)) {
+                console.error(`❌ Invalid cron pattern "${cronPattern}" for report job [${job.title}] (${job.id}); skipping schedule.`);
+                return;
             }
 
             try {
+                const jobId = job.id;
                 const task = cron.schedule(cronPattern, async () => {
-                    console.log(`⏰ [Tehran Time Cron] Executing Scheduled Report Job: ${job.title} (${job.id}) at ${new Date().toLocaleTimeString('fa-IR')}`);
-                    await executeReportJob(job);
+                    const freshDb = getDb();
+                    const freshJob = (freshDb.reportDeliveryJobs || []).find(j => j.id === jobId) || job;
+                    if (freshJob.enabled === false) return;
+                    console.log(`⏰ [Tehran Time Cron] Executing Scheduled Report Job: ${freshJob.title} (${freshJob.id}) at ${new Date().toLocaleTimeString('fa-IR', { timeZone: 'Asia/Tehran' })}`);
+                    try {
+                        await executeReportJob(freshJob);
+                    } catch (execErr) {
+                        console.error(`❌ Scheduled Report Job [${freshJob.title}] (${freshJob.id}) failed:`, execErr?.message || execErr);
+                    }
                 }, {
                     timezone: "Asia/Tehran"
                 });
                 scheduledReportCronTasks.push(task);
-                console.log(`📌 Scheduled Report [${job.title}] with cron pattern "${cronPattern}" (Tehran Time)`);
+                console.log(`📌 Scheduled Report [${job.title}] (${job.scheduleType || 'daily_custom'}) with cron "${cronPattern}" (Asia/Tehran)`);
             } catch (err) {
                 console.error(`Failed to schedule report job ${job.id}:`, err);
             }
@@ -17476,7 +17462,16 @@ async function fetchAndDispatchProductionCompareReport(db, customTargets, job, c
 
     const filename = `Production_Compare_${dateFromA.replace(/[\/\\]/g, '-')}_vs_${dateFromB.replace(/[\/\\]/g, '-')}.pdf`;
 
-    const targets = customTargets && customTargets.length > 0 ? customTargets : collectBotTargets(db, { category: 'production_compare' });
+    const platforms = Array.isArray(job.botPlatforms) && job.botPlatforms.length > 0 ? job.botPlatforms : ['telegram', 'bale'];
+    const targets = customTargets && customTargets.length > 0 ? customTargets : collectBotTargets(db, { category: 'production_compare', platforms });
+
+    if (targets.length === 0) {
+        throw new Error('هیچ گروه مقصدی برای گزارش مقایسه‌ای تولید تنظیم نشده است.');
+    }
+
+    const whatsapp = await safeImport('./backend/whatsapp.js');
+    let sentCount = 0;
+    const errors = [];
 
     for (const target of targets) {
         try {
@@ -17486,103 +17481,227 @@ async function fetchAndDispatchProductionCompareReport(db, customTargets, job, c
                 } else {
                     await telegram.sendBotMessage(target.id, caption);
                 }
+                sentCount++;
             } else if (target.platform === 'bale' && bale) {
                 if (pdfBuffer && job.attachPdf !== false) {
                     await bale.sendBotDocument(target.id, pdfBuffer, filename, caption);
                 } else {
                     await bale.sendBotMessage(target.id, caption);
                 }
-            } else if (target.platform === 'whatsapp' && whatsapp) {
+                sentCount++;
+            } else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
                 if (pdfBuffer && job.attachPdf !== false) {
                     const b64 = pdfBuffer.toString('base64');
-                    await whatsapp.sendMessage(target.id, caption, { data: b64, mimeType: 'application/pdf', filename });
+                    const waRes = await whatsapp.sendMessage(target.id, caption, { data: b64, mimeType: 'application/pdf', filename });
+                    if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در ارسال واتساپ');
                 } else {
-                    await whatsapp.sendMessage(target.id, caption);
+                    const waRes = await whatsapp.sendMessage(target.id, caption);
+                    if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در ارسال واتساپ');
                 }
+                sentCount++;
             }
         } catch (targetErr) {
             console.error(`Error sending production compare report to ${target.platform} (${target.id}):`, targetErr.message);
+            errors.push(`${target.platform}(${target.id}): ${targetErr.message}`);
         }
     }
-    console.log(`✅ Production compare report successfully dispatched to ${targets.length} targets.`);
+
+    if (sentCount === 0) {
+        throw new Error(`ارسال گزارش مقایسه‌ای تولید ناموفق بود: ${errors.join(' | ') || 'پلتفرم‌های انتخابی در دسترس نیستند.'}`);
+    }
+    console.log(`✅ Production compare report successfully dispatched to ${sentCount}/${targets.length} targets.`);
+    return { sentCount, totalTargets: targets.length };
 }
 
 async function executeReportJob(job) {
     const db = getDb();
+    let totalSentCount = 0;
+    let totalAttemptedTargets = 0;
+
     try {
-        console.log(`🚀 Dispatching Scheduled Report Job [${job.title}] to platforms [${(job.botPlatforms || []).join(', ')}]...`);
-        
-        const isProdJob = job.module === 'inventory' || job.module === 'production' || job.reportType === 'production' || job.reportType === 'production_overview' || job.reportType === 'production_comparison' || job.reportType === 'inventory_stock';
-        const isSalesJob = job.module === 'sales' || job.reportType === 'daily_sales' || job.reportType === 'sales_comparison';
-        const isChequeJob = job.module === 'accounting' || 
-            job.reportType === 'cheque_vault' || 
-            job.reportType === 'cheque_not_due' || 
-            job.reportType === 'cheque_overdue' || 
-            job.reportType === 'cheque_matured' || 
-            job.reportType === 'cheques_treasury' || 
+        const activePlatforms = Array.isArray(job.botPlatforms) && job.botPlatforms.length > 0 ? job.botPlatforms : ['telegram', 'bale'];
+        console.log(`🚀 Dispatching Scheduled Report Job [${job.title}] (${job.reportType}) to platforms [${activePlatforms.join(', ')}]...`);
+        const whatsapp = await safeImport('./backend/whatsapp.js');
+
+        const isChequeJob =
+            job.reportType === 'cheque_vault' ||
+            job.reportType === 'cheque_not_due' ||
+            job.reportType === 'cheque_overdue' ||
+            job.reportType === 'cheque_matured' ||
+            job.reportType === 'cheques_treasury' ||
             job.reportType === 'cheque_alerts';
+        const isWarehouseJob = job.reportType === 'warehouse_overview' || job.reportType === 'inventory_stock' || job.module === 'warehouse';
+        const isProdReturnsJob = job.reportType === 'production_returns';
+        const isProdJob = !isProdReturnsJob && !isWarehouseJob && (job.module === 'inventory' || job.module === 'production' || job.reportType === 'production' || job.reportType === 'production_overview' || job.reportType === 'production_comparison');
+        const isSalesJob = job.module === 'sales' || job.reportType === 'daily_sales' || job.reportType === 'sales_comparison' || job.reportType === 'sales_remittances' || job.reportType === 'sales_executive';
 
         const defaultTgGroup = isChequeJob
             ? (db.settings?.chequeVaultTelegramGroupId || db.settings?.botAccountingGroupIdTele || db.settings?.telegramGroupId)
-            : (job.reportType === 'warehouse_overview' || job.module === 'warehouse'
+            : isWarehouseJob
                 ? (db.settings?.warehouseTelegramGroupId || '')
-                : (isProdJob
-                    ? (db.settings?.productionTelegramGroupId || db.settings?.factoryGroupId)
-                    : (isSalesJob ? (db.settings?.dailySalesTelegramGroupId || db.settings?.botDailySalesGroupIdTele) : (db.settings?.botAccountingGroupIdTele || db.settings?.telegramGroupId))));
+                : isProdReturnsJob
+                    ? (db.settings?.prodReturnsTelegramGroupId || db.settings?.productionTelegramGroupId || '')
+                    : isProdJob
+                        ? (db.settings?.productionTelegramGroupId || db.settings?.factoryGroupId)
+                        : isSalesJob
+                            ? (db.settings?.dailySalesTelegramGroupId || db.settings?.botDailySalesGroupIdTele)
+                            : (db.settings?.botAccountingGroupIdTele || db.settings?.telegramGroupId);
 
         const defaultBaleGroup = isChequeJob
             ? (db.settings?.chequeVaultBaleGroupId || db.settings?.botAccountingGroupIdBale || db.settings?.baleGroupId)
-            : (job.reportType === 'warehouse_overview' || job.module === 'warehouse'
+            : isWarehouseJob
                 ? (db.settings?.warehouseBaleGroupId || '')
-                : (isProdJob
-                    ? db.settings?.productionBaleGroupId
-                    : (isSalesJob ? (db.settings?.dailySalesBaleGroupId || db.settings?.botDailySalesGroupIdBale) : (db.settings?.botAccountingGroupIdBale || db.settings?.baleGroupId))));
+                : isProdReturnsJob
+                    ? (db.settings?.prodReturnsBaleGroupId || db.settings?.productionBaleGroupId || '')
+                    : isProdJob
+                        ? db.settings?.productionBaleGroupId
+                        : isSalesJob
+                            ? (db.settings?.dailySalesBaleGroupId || db.settings?.botDailySalesGroupIdBale)
+                            : (db.settings?.botAccountingGroupIdBale || db.settings?.baleGroupId);
 
         const defaultWaGroup = isChequeJob
-            ? (db.settings?.chequeVaultWhatsappGroupId || db.settings?.botBijakGroupIdWhatsApp)
-            : (job.reportType === 'warehouse_overview' || job.module === 'warehouse'
+            ? (db.settings?.chequeVaultWhatsappGroupId || db.settings?.botAccountingGroupIdWhatsApp || db.settings?.botBijakGroupIdWhatsApp)
+            : isWarehouseJob
                 ? (db.settings?.warehouseWhatsappGroupId || '')
-                : (isProdJob
-                    ? db.settings?.productionWhatsappGroupId
-                    : (isSalesJob ? (db.settings?.dailySalesWhatsappGroupId || db.settings?.botDailySalesGroupIdWhatsApp) : (db.settings?.botBijakGroupIdWhatsApp || db.settings?.defaultWarehouseGroup))));
+                : isProdReturnsJob
+                    ? (db.settings?.prodReturnsWhatsappGroupId || db.settings?.productionWhatsappGroupId || '')
+                    : isProdJob
+                        ? db.settings?.productionWhatsappGroupId
+                        : isSalesJob
+                            ? (db.settings?.dailySalesWhatsappGroupId || db.settings?.dailySalesWhatsAppGroupId || db.settings?.botDailySalesGroupIdWhatsApp)
+                            : (db.settings?.botAccountingGroupIdWhatsApp || db.settings?.botBijakGroupIdWhatsApp || db.settings?.defaultWarehouseGroup);
 
-        const teleGroup = job.telegramGroup || job.destinationGroup || defaultTgGroup;
-        const baleGroup = job.baleGroup || job.destinationGroup || defaultBaleGroup;
-        const waGroup = job.whatsappGroup || job.destinationGroup || defaultWaGroup;
+        // Isolate per-platform group IDs so one platform's ID never leaks via legacy destinationGroup into another platform
+        const hasAnyPlatformGroup = Boolean(
+            String(job.telegramGroup || '').trim() ||
+            String(job.baleGroup || '').trim() ||
+            String(job.whatsappGroup || '').trim()
+        );
+        const legacyDest = !hasAnyPlatformGroup ? String(job.destinationGroup || '').trim() : '';
+        const isWaFormat = (val) => /^(\+98|98|09)\d{9}$/.test(val) || val.includes('@c.us') || val.includes('@g.us') || val.startsWith('wa_');
+
+        const teleGroup = String(job.telegramGroup || '').trim() || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '') || defaultTgGroup || '';
+        const baleGroup = String(job.baleGroup || '').trim() || (legacyDest && !isWaFormat(legacyDest) ? legacyDest : '') || defaultBaleGroup || '';
+        const waGroup = String(job.whatsappGroup || '').trim() || (legacyDest && isWaFormat(legacyDest) ? legacyDest.replace(/^wa_/, '') : '') || defaultWaGroup || '';
 
         const customTargets = [];
-        // Prioritize Bale (domestic National Information Network) first so it delivers immediately even if international internet is cut
-        if (job.botPlatforms?.includes('bale') && baleGroup) {
-            const ids = String(baleGroup).split(/[,،;\n\r]+/).map(s => s.trim()).filter(Boolean);
-            ids.forEach(id => customTargets.push({ platform: 'bale', id }));
-        }
-        if (job.botPlatforms?.includes('telegram') && teleGroup) {
-            const ids = String(teleGroup).split(/[,،;\n\r]+/).map(s => s.trim()).filter(Boolean);
-            ids.forEach(id => customTargets.push({ platform: 'telegram', id }));
-        }
-        if (job.botPlatforms?.includes('whatsapp') && waGroup) {
-            const ids = String(waGroup).split(/[,،;\n\r]+/).map(s => s.trim()).filter(Boolean);
-            ids.forEach(id => customTargets.push({ platform: 'whatsapp', id }));
-        }
+        const addTargetIds = (platform, raw) => {
+            if (!raw) return;
+            String(raw).split(/[,،;\n\r]+/).map(s => s.trim()).filter(Boolean).forEach(id => {
+                if (!customTargets.some(t => t.platform === platform && t.id === id)) {
+                    customTargets.push({ platform, id });
+                }
+            });
+        };
 
-        if (job.reportType === 'cheque_vault' || job.reportType === 'cheque_not_due' || job.reportType === 'cheque_overdue' || job.reportType === 'cheque_matured' || job.reportType === 'cheques_treasury' || job.reportType === 'cheque_alerts') {
+        // Prioritize Bale (domestic National Information Network) first so it delivers immediately even if international internet is cut
+        if (activePlatforms.includes('bale') && baleGroup) addTargetIds('bale', baleGroup);
+        if (activePlatforms.includes('telegram') && teleGroup) addTargetIds('telegram', teleGroup);
+        if (activePlatforms.includes('whatsapp') && waGroup) addTargetIds('whatsapp', waGroup);
+
+        const resolveTargetsOrFallback = (fallbackCategory) => {
+            if (customTargets.length > 0) return customTargets;
+            const fallback = collectBotTargets(db, { category: fallbackCategory, platforms: activePlatforms });
+            if (fallback.length > 0) return fallback;
+            if (job.reportType === 'daily_exit_summary' || job.module === 'hr') {
+                const s = db.settings || {};
+                const exitTargets = [];
+                if (activePlatforms.includes('bale')) {
+                    [s.dailyExitReportDedicatedBaleId, s.exitPermitNotificationBaleId, s.exitPermitFirstGroupConfig?.baleId || s.exitPermitFirstGroupConfig?.baleGroupId].forEach(id => {
+                        if (id) exitTargets.push({ platform: 'bale', id: String(id).trim() });
+                    });
+                }
+                if (activePlatforms.includes('telegram')) {
+                    [s.dailyExitReportDedicatedTelegramId, s.exitPermitNotificationTelegramId, s.exitPermitFirstGroupConfig?.telegramId || s.exitPermitFirstGroupConfig?.telegramGroupId].forEach(id => {
+                        if (id) exitTargets.push({ platform: 'telegram', id: String(id).trim() });
+                    });
+                }
+                if (activePlatforms.includes('whatsapp')) {
+                    [s.dailyExitReportDedicatedWhatsAppId, s.exitPermitNotificationGroup, s.exitPermitFirstGroupConfig?.groupId || s.exitPermitFirstGroupConfig?.whatsappGroupId].forEach(id => {
+                        if (id) exitTargets.push({ platform: 'whatsapp', id: String(id).trim() });
+                    });
+                }
+                if (exitTargets.length > 0) return exitTargets;
+            }
+            throw new Error(`هیچ شناسه گروه یا کاربری برای ارسال گزارش [${job.title}] در پلتفرم‌های انتخابی (${activePlatforms.join('، ')}) تنظیم نشده است.`);
+        };
+
+        const dispatchToTargets = async (targets, { text, pdfBuffer = null, pdfFilename = 'Report.pdf' }) => {
+            if (!targets || targets.length === 0) {
+                throw new Error(`هیچ مقصد فعالی برای ارسال گزارش [${job.title}] یافت نشد.`);
+            }
+            totalAttemptedTargets = targets.length;
+            let sentCount = 0;
+            const sendErrors = [];
+            const safePdf = pdfBuffer ? (Buffer.isBuffer(pdfBuffer) ? pdfBuffer : Buffer.from(pdfBuffer)) : null;
+
+            for (const target of targets) {
+                try {
+                    if (target.platform === 'telegram' && telegram) {
+                        if (safePdf && job.attachPdf !== false) {
+                            await telegram.sendBotDocument(target.id, safePdf, pdfFilename, text);
+                        } else {
+                            await telegram.sendBotMessage(target.id, text);
+                        }
+                        sentCount++;
+                    } else if (target.platform === 'bale' && bale) {
+                        if (safePdf && job.attachPdf !== false) {
+                            await bale.sendBotDocument(target.id, safePdf, pdfFilename, text);
+                        } else {
+                            await bale.sendBotMessage(target.id, text);
+                        }
+                        sentCount++;
+                    } else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
+                        let waRes;
+                        if (safePdf && job.attachPdf !== false) {
+                            const b64 = safePdf.toString('base64');
+                            waRes = await whatsapp.sendMessage(target.id, text, { data: b64, mimeType: 'application/pdf', filename: pdfFilename });
+                        } else {
+                            waRes = await whatsapp.sendMessage(target.id, text);
+                        }
+                        if (waRes && waRes.success === false) {
+                            throw new Error(waRes.error || 'خطا در ارسال واتساپ');
+                        }
+                        sentCount++;
+                    } else {
+                        sendErrors.push(`${target.platform}(${target.id}): ماژول ارسال در دسترس نیست`);
+                    }
+                } catch (targetErr) {
+                    console.error(`Error sending report [${job.reportType}] to ${target.platform} (${target.id}):`, targetErr.message);
+                    sendErrors.push(`${target.platform}(${target.id}): ${targetErr.message}`);
+                }
+            }
+
+            totalSentCount = sentCount;
+            if (sentCount === 0) {
+                throw new Error(`ارسال گزارش به تمام مقاصد ناموفق بود: ${sendErrors.join(' | ') || 'خطا در اتصال پیام‌رسان'}`);
+            }
+            return { sentCount, totalTargets: targets.length, sendErrors };
+        };
+
+        if (isChequeJob) {
             // Send Vault Cheques Report matching Sayan ERP criteria
             let rType = 'vault';
             if (job.reportType === 'cheque_not_due') rType = 'not_due';
             else if (job.reportType === 'cheque_overdue') rType = 'overdue';
             else if (job.reportType === 'cheque_matured') rType = 'matured';
             
-            const res = await sendTreasuryChequesReport(db, customTargets.length > 0 ? customTargets : null, job.botPlatforms, {
+            const res = await sendTreasuryChequesReport(db, customTargets.length > 0 ? customTargets : null, activePlatforms, {
                 attachPdf: job.attachPdf ?? true,
                 attachExcel: job.attachExcel ?? true,
                 reportType: rType
             });
+            if (!res || res.success === false || res.sent === false) {
+                throw new Error(res?.error || `ارسال گزارش چک‌ها (${rType}) ناموفق بود.`);
+            }
+            totalSentCount = (res.results || []).filter(r => r.success).length || 1;
+            totalAttemptedTargets = (res.results || []).length || totalSentCount;
             console.log(`✅ Cheques report (${rType}) dispatched successfully: ${res?.count || 0} cheques found.`);
         } else if (job.reportType === 'customer_balances' || job.reportType === 'traz') {
             // Sayan Customer Balances (Traz)
             console.log("📊 Starting Sayan customer balances (Traz) report dispatch...");
-            try {
-                const list = await getCustomerBalancesData(db);
+            const targets = resolveTargetsOrFallback('accounting');
+            const list = await getCustomerBalancesData(db);
                 const debtors = list.filter(r => (r.rawBalance || 0) > 0).sort((a, b) => Math.abs(b.rawBalance) - Math.abs(a.rawBalance));
                 const creditors = list.filter(r => (r.rawBalance || 0) < 0).sort((a, b) => Math.abs(b.rawBalance) - Math.abs(a.rawBalance));
 
@@ -17684,41 +17803,17 @@ async function executeReportJob(job) {
                     }
                 }
 
-                for (const target of customTargets) {
-                    try {
-                        if (target.platform === 'telegram' && telegram) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                await telegram.sendBotDocument(target.id, pdfBuffer, `Customer_Balances_${Date.now()}.pdf`, msg);
-                            } else {
-                                await telegram.sendBotMessage(target.id, msg);
-                            }
-                        } else if (target.platform === 'bale' && bale) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                await bale.sendBotDocument(target.id, pdfBuffer, `Customer_Balances_${Date.now()}.pdf`, msg);
-                            } else {
-                                await bale.sendBotMessage(target.id, msg);
-                            }
-                        } else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                const b64 = pdfBuffer.toString('base64');
-                                await whatsapp.sendMessage(target.id, msg, { data: b64, mimeType: 'application/pdf', filename: 'Customer_Balances.pdf' });
-                            } else {
-                                await whatsapp.sendMessage(target.id, msg);
-                            }
-                        }
-                    } catch (targetErr) {
-                        console.error(`Error sending customer balances report to ${target.platform} (${target.id}):`, targetErr.message);
-                    }
-                }
-                console.log(`✅ Customer balances report successfully dispatched to ${customTargets.length} targets.`);
-            } catch (err) {
-                console.error("Error generating/sending customer balances report:", err);
-            }
+                const deliveryRes = await dispatchToTargets(targets, {
+                    text: msg,
+                    pdfBuffer,
+                    pdfFilename: `Customer_Balances_${Date.now()}.pdf`
+                });
+                console.log(`✅ Customer balances report successfully dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.reportType === 'warehouse_overview') {
             // Dispatch Warehouse Daily Overview to configured groups with dynamic compilation!
-            try {
-                console.log("📊 Starting dynamic compilation of warehouse daily overview report...");
-                const overview = db.warehouseOverview || {};
+            console.log("📊 Starting dynamic compilation of warehouse daily overview report...");
+            const targets = resolveTargetsOrFallback('warehouse');
+            const overview = db.warehouseOverview || {};
                 const lastYearOverrides = overview.lastYearOverrides || {};
                 const currentOverrides = overview.currentOverrides || {};
                 const goodsInTransit = overview.goodsInTransit || [];
@@ -17764,8 +17859,10 @@ async function executeReportJob(job) {
                 const report1Jalali = meta.report1Jalali || '۱۴۰۴/۱۲/۲۹';
                 const report2Jalali = getTodayJalaliStr();
                 const reportDate = getTodayJalaliStr();
+                const report1Label = meta.report1Label || `منتهی به ${report1Jalali}`;
+                const report2Label = meta.report2Label || `امروز (${report2Jalali})`;
                 const report1Miladi = meta.report1Miladi || '2025-03-20';
-                const report2Miladi = new Date().toISOString().split('T')[0];
+                const report2Miladi = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
                 const cumulativeFromLastYear = !isYearClosed;
 
                 const y1 = getJalaliYear(report1Jalali);
@@ -18357,48 +18454,26 @@ async function executeReportJob(job) {
                 msg += `🤖 *سامانه یکپارچه مانیتورینگ انبار و زنجیره تامین سایان ERP*`;
 
                 const caption = msg;
-                const whatsapp = await safeImport('./backend/whatsapp.js');
-
-                for (const target of customTargets) {
-                    try {
-                        if (target.platform === 'telegram' && telegram) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                await telegram.sendBotDocument(target.id, pdfBuffer, `Warehouse_Overview_${Date.now()}.pdf`, caption);
-                            } else {
-                                await telegram.sendBotMessage(target.id, caption);
-                            }
-                        } else if (target.platform === 'bale' && bale) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                await bale.sendBotDocument(target.id, pdfBuffer, `Warehouse_Overview_${Date.now()}.pdf`, caption);
-                            } else {
-                                await bale.sendBotMessage(target.id, caption);
-                            }
-                        } else if (target.platform === 'whatsapp' && whatsapp) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                const b64 = pdfBuffer.toString('base64');
-                                await whatsapp.sendMessage(target.id, caption, { data: b64, mimeType: 'application/pdf', filename: 'Warehouse_Overview.pdf' });
-                            } else {
-                                await whatsapp.sendMessage(target.id, caption);
-                            }
-                        }
-                    } catch (targetErr) {
-                        console.error(`Error sending warehouse report to ${target.platform} (${target.id}):`, targetErr.message);
-                    }
-                }
-                console.log(`✅ Warehouse overview report dynamically compiled and dispatched to ${customTargets.length} targets.`);
-            } catch (whErr) {
-                console.error("Error generating/sending warehouse report:", whErr);
-            }
+                const deliveryRes = await dispatchToTargets(targets, {
+                    text: caption,
+                    pdfBuffer,
+                    pdfFilename: `Warehouse_Overview_${Date.now()}.pdf`
+                });
+                console.log(`✅ Warehouse overview report dynamically compiled and dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.reportType === 'inventory_stock') {
             // Sayan Inventory & Stock Kardex Overview
             console.log("📦 Starting Sayan inventory & stock kardex report dispatch...");
-            try {
-                const todayShamsi = new Date().toLocaleDateString('fa-IR');
-                let inventoryItems = [];
-                const sayanUrl = db.settings?.sayanApiUrl || process.env.SAYAN_API_URL;
-                const sayanKey = db.settings?.sayanApiKey || process.env.SAYAN_API_KEY;
-                if (sayanUrl && sayanKey) {
-                    const gregToday = new Date().toISOString().split('T')[0];
+            const targets = resolveTargetsOrFallback('warehouse');
+            const now = new Date();
+            const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+            const [gy, gm, gd] = tehranStr.split('-').map(Number);
+            const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
+            const todayShamsi = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
+            let inventoryItems = [];
+            const sayanUrl = db.settings?.sayanApiUrl || process.env.SAYAN_API_URL;
+            const sayanKey = db.settings?.sayanApiKey || process.env.SAYAN_API_KEY;
+            if (sayanUrl && sayanKey) {
+                const gregToday = tehranStr;
                     const sql = `
                         WITH GroupedStock AS (
                             SELECT 
@@ -18460,28 +18535,17 @@ async function executeReportJob(job) {
                 }
                 msg += `\n🤖 *سامانه جامع پایش انبار و لجستیک سایان ERP*`;
 
-                for (const target of customTargets) {
-                    try {
-                        if (target.platform === 'telegram' && telegram) await telegram.sendBotMessage(target.id, msg);
-                        else if (target.platform === 'bale' && bale) await bale.sendBotMessage(target.id, msg);
-                        else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) await whatsapp.sendMessage(target.id, msg);
-                    } catch (targetErr) {
-                        console.error(`Error sending stock report to ${target.platform} (${target.id}):`, targetErr.message);
-                    }
-                }
-                console.log(`✅ Stock kardex report dispatched to ${customTargets.length} targets.`);
-            } catch (stockErr) {
-                console.error("Error generating/sending stock kardex report:", stockErr);
-            }
+                const deliveryRes = await dispatchToTargets(targets, { text: msg });
+                console.log(`✅ Stock kardex report dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.reportType === 'production_returns') {
             // Sayan Production Returns & Wastes Report
             console.log("⚠️ Starting Sayan production returns report dispatch...");
-            try {
-                const now = new Date();
-                const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
-                const [gy, gm, gd] = tehranStr.split('-').map(Number);
-                const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
-                const todayShamsi = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
+            const targets = resolveTargetsOrFallback('production_returns');
+            const now = new Date();
+            const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+            const [gy, gm, gd] = tehranStr.split('-').map(Number);
+            const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
+            const todayShamsi = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
 
                 const items = await queryProductionReturnsData(db, todayShamsi, todayShamsi);
                 const totalWeight = items.reduce((sum, item) => sum + parseFloat(item.Quantity || 0), 0);
@@ -18546,45 +18610,21 @@ async function executeReportJob(job) {
                     }
                 }
 
-                for (const target of customTargets) {
-                    try {
-                        if (target.platform === 'telegram' && telegram) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                await telegram.sendBotDocument(target.id, pdfBuffer, `Production_Returns_${todayShamsi.replace(/[\/\\]/g, '-')}.pdf`, msg);
-                            } else {
-                                await telegram.sendBotMessage(target.id, msg);
-                            }
-                        } else if (target.platform === 'bale' && bale) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                await bale.sendBotDocument(target.id, pdfBuffer, `Production_Returns_${todayShamsi.replace(/[\/\\]/g, '-')}.pdf`, msg);
-                            } else {
-                                await bale.sendBotMessage(target.id, msg);
-                            }
-                        } else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                const b64 = pdfBuffer.toString('base64');
-                                await whatsapp.sendMessage(target.id, msg, { data: b64, mimeType: 'application/pdf', filename: 'Production_Returns.pdf' });
-                            } else {
-                                await whatsapp.sendMessage(target.id, msg);
-                            }
-                        }
-                    } catch (targetErr) {
-                        console.error(`Error sending production returns report to ${target.platform} (${target.id}):`, targetErr.message);
-                    }
-                }
-                console.log(`✅ Production returns report dispatched to ${customTargets.length} targets.`);
-            } catch (retErr) {
-                console.error("Error generating/sending production returns report:", retErr);
-            }
+                const deliveryRes = await dispatchToTargets(targets, {
+                    text: msg,
+                    pdfBuffer,
+                    pdfFilename: `Production_Returns_${todayShamsi.replace(/[\/\\]/g, '-')}.pdf`
+                });
+                console.log(`✅ Production returns report dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.reportType === 'production_overview') {
             // Sayan Production Daily Overview (Live + Archive fallback)
             console.log("🏭 Starting Sayan production overview report dispatch...");
-            try {
-                const now = new Date();
-                const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
-                const [gy, gm, gd] = tehranStr.split('-').map(Number);
-                const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
-                const todayShamsi = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
+            const targets = resolveTargetsOrFallback('production');
+            const now = new Date();
+            const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+            const [gy, gm, gd] = tehranStr.split('-').map(Number);
+            const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
+            const todayShamsi = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
 
                 const archive = db.productionWasteArchive || [];
                 const todayArchiveEntry = archive.find(e => e.dateFrom === todayShamsi || e.dateTo === todayShamsi);
@@ -18626,49 +18666,31 @@ async function executeReportJob(job) {
 
                 const caption = buildProductionCaption(todayShamsi, totals, waste);
 
-                for (const target of customTargets) {
-                    try {
-                        if (target.platform === 'telegram' && telegram) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                await telegram.sendBotDocument(target.id, pdfBuffer, `Production_Report_${todayShamsi.replace(/[\/\\]/g, '-')}.pdf`, caption);
-                            } else {
-                                await telegram.sendBotMessage(target.id, caption);
-                            }
-                        } else if (target.platform === 'bale' && bale) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                await bale.sendBotDocument(target.id, pdfBuffer, `Production_Report_${todayShamsi.replace(/[\/\\]/g, '-')}.pdf`, caption);
-                            } else {
-                                await bale.sendBotMessage(target.id, caption);
-                            }
-                        } else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
-                            if (pdfBuffer && job.attachPdf !== false) {
-                                const b64 = pdfBuffer.toString('base64');
-                                await whatsapp.sendMessage(target.id, caption, { data: b64, mimeType: 'application/pdf', filename: 'Production_Report.pdf' });
-                            } else {
-                                await whatsapp.sendMessage(target.id, caption);
-                            }
-                        }
-                    } catch (targetErr) {
-                        console.error(`Error sending production report to ${target.platform} (${target.id}):`, targetErr.message);
-                    }
-                }
-                console.log(`✅ Production overview report dispatched to ${customTargets.length} targets.`);
-            } catch (prodErr) {
-                console.error("Error generating/sending production report:", prodErr);
-            }
+                const deliveryRes = await dispatchToTargets(targets, {
+                    text: caption,
+                    pdfBuffer,
+                    pdfFilename: `Production_Report_${todayShamsi.replace(/[\/\\]/g, '-')}.pdf`
+                });
+                console.log(`✅ Production overview report dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.reportType === 'production_comparison') {
             const compRanges = getComparisonDateRanges(job.comparisonPeriod || 'yesterday_vs_last_year');
-            await fetchAndDispatchProductionCompareReport(db, customTargets, job, compRanges);
+            const compRes = await fetchAndDispatchProductionCompareReport(db, customTargets, job, compRanges);
+            totalSentCount = compRes?.sentCount || 1;
+            totalAttemptedTargets = compRes?.totalTargets || 1;
         } else if (job.reportType === 'sales_remittances') {
             // Sayan Sales Remittances Overview
             console.log("🚚 Starting Sayan sales remittances report dispatch...");
-            try {
-                const todayShamsi = new Date().toLocaleDateString('fa-IR');
-                let remittances = [];
-                const sayanUrl = db.settings?.sayanApiUrl || process.env.SAYAN_API_URL;
-                const sayanKey = db.settings?.sayanApiKey || process.env.SAYAN_API_KEY;
-                if (sayanUrl && sayanKey) {
-                    const gregToday = new Date().toISOString().split('T')[0];
+            const targets = resolveTargetsOrFallback('sales');
+            const now = new Date();
+            const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+            const [gy, gm, gd] = tehranStr.split('-').map(Number);
+            const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
+            const todayShamsi = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
+            let remittances = [];
+            const sayanUrl = db.settings?.sayanApiUrl || process.env.SAYAN_API_URL;
+            const sayanKey = db.settings?.sayanApiKey || process.env.SAYAN_API_KEY;
+            if (sayanUrl && sayanKey) {
+                const gregToday = tehranStr;
                     const sql = `
                         SELECT 
                             t10.Field_001 as DocId,
@@ -18715,134 +18737,126 @@ async function executeReportJob(job) {
                 }
                 msg += `\n🤖 *سامانه مانیتورینگ خروج و بارگیری انبار*`;
 
-                for (const target of customTargets) {
-                    try {
-                        if (target.platform === 'telegram' && telegram) await telegram.sendBotMessage(target.id, msg);
-                        else if (target.platform === 'bale' && bale) await bale.sendBotMessage(target.id, msg);
-                        else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) await whatsapp.sendMessage(target.id, msg);
-                    } catch (targetErr) {
-                        console.error(`Error sending remittances report to ${target.platform} (${target.id}):`, targetErr.message);
-                    }
-                }
-                console.log(`✅ Remittances report dispatched to ${customTargets.length} targets.`);
-            } catch (remErr) {
-                console.error("Error generating/sending remittances report:", remErr);
-            }
+                const deliveryRes = await dispatchToTargets(targets, { text: msg });
+                console.log(`✅ Remittances report dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.reportType === 'sales_executive') {
             // Sayan Executive Sales Summary
             console.log("💼 Starting executive sales report dispatch...");
-            try {
-                const now = new Date();
-                const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
-                const [gy, gm, gd] = tehranStr.split('-').map(Number);
-                const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
-                const todayShamsi = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
+            const targets = resolveTargetsOrFallback('sales');
+            const now = new Date();
+            const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+            const [gy, gm, gd] = tehranStr.split('-').map(Number);
+            const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
+            const todayShamsi = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
 
-                const salesResult = await fetchProcessedSayanSalesData(db, todayShamsi, todayShamsi);
-                const totals = salesResult?.totals || {};
-                const totalSalesAmount = parseFloat(totals.totalSalesAmount || totals.netSalesAmount || 0);
-                const totalSalesWeight = parseFloat(totals.totalSalesWeight || totals.netSalesWeight || 0);
-                const totalReturnsAmount = parseFloat(totals.totalReturnsAmount || 0);
-                const totalReturnsWeight = parseFloat(totals.totalReturnsWeight || 0);
-                const netAmount = totalSalesAmount - totalReturnsAmount;
-                const netWeight = totalSalesWeight - totalReturnsWeight;
-                const invoiceCount = (salesResult?.invoices || []).length;
+            const salesResult = await fetchProcessedSayanSalesData(db, todayShamsi, todayShamsi);
+            const sSummary = salesResult?.summary || salesResult?.totals || {};
+            const totalSalesAmount = parseFloat(sSummary.totalSalesAmt || sSummary.totalSalesAmount || sSummary.netSalesAmount || 0);
+            const totalReturnsAmount = parseFloat(sSummary.totalReturnAmt || sSummary.totalReturnsAmount || 0);
+            const netAmount = parseFloat(sSummary.netAmount ?? (totalSalesAmount - totalReturnsAmount)) || 0;
+            const totalSalesWeight = parseFloat(sSummary.totalSalesQty || sSummary.totalSalesWeight || sSummary.netSalesWeight || 0);
+            const totalReturnsWeight = parseFloat(sSummary.totalReturnQty || sSummary.totalReturnsWeight || 0);
+            const netWeight = parseFloat(sSummary.netWeight ?? (totalSalesWeight - totalReturnsWeight)) || 0;
+            const salesRows = salesResult?.salesRows || salesResult?.invoices || [];
+            const invoiceCount = Number(sSummary.invoiceCount ?? salesRows.length ?? 0);
 
-                const fRial = (n) => (Math.round(n) || 0).toLocaleString('fa-IR') + ' ریال';
-                const fKg = (n) => (Math.round(n) || 0).toLocaleString('fa-IR') + ' ک‌گ';
+            const fRial = (n) => (Math.round(n) || 0).toLocaleString('fa-IR') + ' ریال';
+            const fKg = (n) => (Math.round(n) || 0).toLocaleString('fa-IR') + ' ک‌گ';
 
-                let msg = `💼 *گزارش خلاصه مدیریتی ارشد فروش کارخانه (Executive Summary)*\n`;
-                msg += `📅 *تاریخ:* ${todayShamsi}\n`;
-                msg += `🏢 *سامانه جامع گزارشات فروش سایان ERP*\n`;
-                msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
-                msg += `💰 *مبلغ فروش ناخالص:* *${fRial(totalSalesAmount)}*\n`;
-                if (totalReturnsAmount > 0) {
-                    msg += `🔻 *مبلغ برگشت از فروش:* *${fRial(totalReturnsAmount)}*\n`;
-                }
-                msg += `💵 *خالص فروش نهایی:* *${fRial(netAmount)}*\n`;
-                msg += `⚖️ *خالص وزن بارگیری:* *${fKg(netWeight)}*\n`;
-                msg += `📄 *تعداد فاکتورهای صادره:* *${invoiceCount.toLocaleString('fa-IR')} فقره*\n`;
-                msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
-
-                const buyerMap = new Map();
-                (salesResult?.invoices || []).forEach(inv => {
-                    const b = inv.CustomerName || inv.BuyerName || 'نامشخص';
-                    buyerMap.set(b, (buyerMap.get(b) || 0) + (parseFloat(inv.TotalAmount || inv.Amount) || 0));
-                });
-                const topBuyers = Array.from(buyerMap.entries()).sort((a, b) => b[1] - a[1]).slice(0, 4);
-                if (topBuyers.length > 0) {
-                    msg += `🏆 *مشتریان برتر امروز:*\n`;
-                    topBuyers.forEach(([name, amount], idx) => {
-                        msg += `  ${(idx + 1).toLocaleString('fa-IR')}. *${name}:* ${fRial(amount)}\n`;
-                    });
-                    msg += `\n`;
-                }
-
-                for (const target of customTargets) {
-                    try {
-                        if (target.platform === 'telegram' && telegram) await telegram.sendBotMessage(target.id, msg);
-                        else if (target.platform === 'bale' && bale) await bale.sendBotMessage(target.id, msg);
-                        else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) await whatsapp.sendMessage(target.id, msg);
-                    } catch (targetErr) {
-                        console.error(`Error sending executive sales report to ${target.platform} (${target.id}):`, targetErr.message);
-                    }
-                }
-                console.log(`✅ Executive sales report dispatched to ${customTargets.length} targets.`);
-            } catch (execErr) {
-                console.error("Error generating/sending executive sales report:", execErr);
+            let msg = `💼 *گزارش خلاصه مدیریتی ارشد فروش کارخانه (Executive Summary)*\n`;
+            msg += `📅 *تاریخ:* ${todayShamsi}\n`;
+            msg += `🏢 *سامانه جامع گزارشات فروش سایان ERP*\n`;
+            msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
+            msg += `💰 *مبلغ فروش ناخالص:* *${fRial(totalSalesAmount)}*\n`;
+            if (totalReturnsAmount > 0) {
+                msg += `🔻 *مبلغ برگشت از فروش:* *${fRial(totalReturnsAmount)}*\n`;
             }
+            msg += `💵 *خالص فروش نهایی:* *${fRial(netAmount)}*\n`;
+            msg += `⚖️ *خالص وزن بارگیری:* *${fKg(netWeight)}*\n`;
+            msg += `📄 *تعداد فاکتورهای صادره:* *${invoiceCount.toLocaleString('fa-IR')} فقره*\n`;
+            msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
+
+            const buyerMap = new Map();
+            salesRows.forEach(row => {
+                const isRet = String(row.OpCode || '').trim() === '13';
+                const b = row.CustomerName || row.BuyerName || 'نامشخص';
+                const amt = parseFloat(row.TotalAmount || row.Amount || 0) || 0;
+                buyerMap.set(b, (buyerMap.get(b) || 0) + (isRet ? -amt : amt));
+            });
+            const topBuyers = Array.from(buyerMap.entries()).filter(([, a]) => a > 0).sort((a, b) => b[1] - a[1]).slice(0, 4);
+            if (topBuyers.length > 0) {
+                msg += `🏆 *مشتریان برتر امروز:*\n`;
+                topBuyers.forEach(([name, amount], idx) => {
+                    msg += `  ${(idx + 1).toLocaleString('fa-IR')}. *${name}:* ${fRial(amount)}\n`;
+                });
+                msg += `\n`;
+            }
+
+            const deliveryRes = await dispatchToTargets(targets, { text: msg });
+            console.log(`✅ Executive sales report dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.reportType === 'daily_exit_summary') {
             // Factory Exit & Permits Summary
             console.log("🚪 Starting factory daily exit permits report dispatch...");
-            try {
-                const todayShamsi = new Date().toLocaleDateString('fa-IR');
-                const permits = (db.exitPermits || []).filter(p => {
-                    return (p.date || p.createdAt || '').includes(todayShamsi) || (p.createdAt && p.createdAt.startsWith(new Date().toISOString().split('T')[0]));
-                });
+            const targets = resolveTargetsOrFallback('hr');
+            const now = new Date();
+            const tehranStr = now.toLocaleDateString('en-CA', { timeZone: 'Asia/Tehran' });
+            const [gy, gm, gd] = tehranStr.split('-').map(Number);
+            const jToday = jalaali.toJalaali ? jalaali.toJalaali(gy, gm, gd) : { jy: 1404, jm: 1, jd: 1 };
+            const todayShamsiEn = `${jToday.jy}/${String(jToday.jm).padStart(2, '0')}/${String(jToday.jd).padStart(2, '0')}`;
+            const toEnDigits = (s) => String(s || '').replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d)).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
 
-                const goodsCount = permits.filter(p => p.type === 'GOODS' || p.type === 'KALA').length;
-                const personalCount = permits.filter(p => p.type === 'PERSONAL' || p.type === 'PERSONNEL').length;
-                const vehicleCount = permits.filter(p => p.type === 'VEHICLE').length;
+            const permits = (db.exitPermits || []).filter(p => {
+                const pDateEn = toEnDigits(p.date || '');
+                const pCreated = String(p.createdAt || '');
+                return pDateEn.includes(todayShamsiEn) || pCreated.startsWith(tehranStr);
+            });
 
-                let msg = `🚪 *گزارش روزانه مجوزهای خروج و تردد کارخانه*\n`;
-                msg += `📅 *تاریخ:* ${todayShamsi}\n`;
-                msg += `📑 *مجموع برگه‌های خروج صادرشده:* *${permits.length.toLocaleString('fa-IR')} فقره*\n`;
-                msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
-                msg += `📦 برگه‌های خروج کالا و اقلام: *${goodsCount.toLocaleString('fa-IR')}*\n`;
-                msg += `🚶‍♂️ برگه‌های تردد پرسنل: *${personalCount.toLocaleString('fa-IR')}*\n`;
-                msg += `🚗 برگه‌های تردد خودرو: *${vehicleCount.toLocaleString('fa-IR')}*\n`;
-                msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
-                msg += `🤖 *سامانه حراست و مدیریت تردد*`;
+            const goodsCount = permits.filter(p => p.type === 'GOODS' || p.type === 'KALA').length;
+            const personalCount = permits.filter(p => p.type === 'PERSONAL' || p.type === 'PERSONNEL').length;
+            const vehicleCount = permits.filter(p => p.type === 'VEHICLE').length;
 
-                for (const target of customTargets) {
-                    try {
-                        if (target.platform === 'telegram' && telegram) await telegram.sendBotMessage(target.id, msg);
-                        else if (target.platform === 'bale' && bale) await bale.sendBotMessage(target.id, msg);
-                        else if (target.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) await whatsapp.sendMessage(target.id, msg);
-                    } catch (targetErr) {
-                        console.error(`Error sending exit permits report to ${target.platform} (${target.id}):`, targetErr.message);
-                    }
-                }
-                console.log(`✅ Daily exit permits report dispatched to ${customTargets.length} targets.`);
-            } catch (exitErr) {
-                console.error("Error generating/sending daily exit report:", exitErr);
-            }
+            let msg = `🚪 *گزارش روزانه مجوزهای خروج و تردد کارخانه*\n`;
+            msg += `📅 *تاریخ:* ${todayShamsiEn}\n`;
+            msg += `📑 *مجموع برگه‌های خروج صادرشده:* *${permits.length.toLocaleString('fa-IR')} فقره*\n`;
+            msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
+            msg += `📦 برگه‌های خروج کالا و اقلام: *${goodsCount.toLocaleString('fa-IR')}*\n`;
+            msg += `🚶‍♂️ برگه‌های تردد پرسنل: *${personalCount.toLocaleString('fa-IR')}*\n`;
+            msg += `🚗 برگه‌های تردد خودرو: *${vehicleCount.toLocaleString('fa-IR')}*\n`;
+            msg += `➖➖➖➖➖➖➖➖➖➖➖➖\n`;
+            msg += `🤖 *سامانه حراست و مدیریت تردد*`;
+
+            const deliveryRes = await dispatchToTargets(targets, { text: msg });
+            console.log(`✅ Daily exit permits report dispatched to ${deliveryRes.sentCount}/${deliveryRes.totalTargets} targets.`);
         } else if (job.scheduleType === 'daily_comp_1900' || job.reportType === 'sales_comparison') {
             const dispatchTargets = customTargets.length > 0
                 ? customTargets
                 : collectBotTargets(db, {
                     category: 'sales',
-                    platforms: job.botPlatforms && job.botPlatforms.length > 0 ? job.botPlatforms : ['telegram', 'bale', 'whatsapp']
+                    platforms: activePlatforms
                 });
+
+            if (dispatchTargets.length === 0) {
+                throw new Error(`هیچ گروه مقصدی برای گزارش مقایسه‌ای فروش [${job.title}] تنظیم نشده است.`);
+            }
+
+            totalAttemptedTargets = dispatchTargets.length;
+            let compDocSent = 0;
+            let compMsgSent = 0;
+            const compErrors = [];
 
             const sendFn = async (_chatId, text, opts) => {
                 for (const tgt of dispatchTargets) {
                     try {
-                        if (tgt.platform === 'telegram' && telegram) await telegram.sendBotMessage(tgt.id, text, opts);
-                        else if (tgt.platform === 'bale' && bale) await bale.sendBotMessage(tgt.id, text, opts);
-                        else if (tgt.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) await whatsapp.sendMessage(tgt.id, text);
+                        if (tgt.platform === 'telegram' && telegram) { await telegram.sendBotMessage(tgt.id, text, opts); compMsgSent++; }
+                        else if (tgt.platform === 'bale' && bale) { await bale.sendBotMessage(tgt.id, text, opts); compMsgSent++; }
+                        else if (tgt.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
+                            const waRes = await whatsapp.sendMessage(tgt.id, text);
+                            if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
+                            compMsgSent++;
+                        }
                     } catch (e) {
                         console.error(`Compare Msg Send err (${tgt.platform} / ${tgt.id}):`, e.message);
+                        compErrors.push(`${tgt.platform}(${tgt.id}): ${e.message}`);
                     }
                 }
             };
@@ -18853,14 +18867,19 @@ async function executeReportJob(job) {
                     try {
                         if (tgt.platform === 'telegram' && telegram) {
                             await telegram.sendBotDocument(tgt.id, safeBuf, filename, caption);
+                            compDocSent++;
                         } else if (tgt.platform === 'bale' && bale) {
                             await bale.sendBotDocument(tgt.id, safeBuf, filename, caption);
+                            compDocSent++;
                         } else if (tgt.platform === 'whatsapp' && whatsapp && whatsapp.sendMessage) {
                             const b64 = safeBuf.toString('base64');
-                            await whatsapp.sendMessage(tgt.id, caption || '', { data: b64, mimeType: 'application/pdf', filename: filename });
+                            const waRes = await whatsapp.sendMessage(tgt.id, caption || '', { data: b64, mimeType: 'application/pdf', filename: filename });
+                            if (waRes && waRes.success === false) throw new Error(waRes.error || 'خطا در واتساپ');
+                            compDocSent++;
                         }
                     } catch (e) {
                         console.error(`Compare Doc Send err (${tgt.platform} / ${tgt.id}):`, e.message);
+                        compErrors.push(`${tgt.platform}(${tgt.id}): ${e.message}`);
                     }
                 }
             };
@@ -18880,21 +18899,47 @@ async function executeReportJob(job) {
                 compRanges.labelA, 
                 compRanges.labelB
             );
+
+            totalSentCount = compDocSent || compMsgSent;
+            if (totalSentCount === 0) {
+                throw new Error(`ارسال گزارش مقایسه‌ای فروش ناموفق بود: ${compErrors.join(' | ') || 'خطا در پیام‌رسان‌ها'}`);
+            }
         } else {
             // Standard daily sales report
             const timeLabel = job.sendTime ? `ساعت ${job.sendTime}` : 'گزارش روزانه';
-            await sendDailySalesReportForDate(db, new Date(), timeLabel, customTargets.length > 0 ? customTargets : null, job.botPlatforms);
+            const salesRes = await sendDailySalesReportForDate(db, new Date(), timeLabel, customTargets.length > 0 ? customTargets : null, activePlatforms);
+            totalSentCount = salesRes?.successfulSends || 1;
+            totalAttemptedTargets = salesRes?.totalTargets || totalSentCount;
         }
 
-        // Update last run timestamp
-        const jobIndex = db.reportDeliveryJobs?.findIndex(j => j.id === job.id);
+        // Update last run status & timestamp
+        const freshDb = getDb();
+        const jobIndex = freshDb.reportDeliveryJobs?.findIndex(j => j.id === job.id);
         if (jobIndex > -1) {
-            db.reportDeliveryJobs[jobIndex].lastRunAt = new Date().toLocaleString('fa-IR');
-            saveDb(db);
+            freshDb.reportDeliveryJobs[jobIndex].lastRunAt = new Date().toLocaleString('fa-IR', { timeZone: 'Asia/Tehran' });
+            freshDb.reportDeliveryJobs[jobIndex].lastRunStatus = 'success';
+            delete freshDb.reportDeliveryJobs[jobIndex].lastRunError;
+            freshDb.reportDeliveryJobs[jobIndex].lastSentCount = totalSentCount;
+            freshDb.reportDeliveryJobs[jobIndex].lastTargetCount = totalAttemptedTargets;
+            saveDb(freshDb);
         }
-        return { success: true };
+        return { success: true, sentCount: totalSentCount, totalTargets: totalAttemptedTargets };
     } catch (err) {
         console.error(`Error executing report job ${job.id}:`, err);
+        try {
+            const freshDb = getDb();
+            const jobIndex = freshDb.reportDeliveryJobs?.findIndex(j => j.id === job.id);
+            if (jobIndex > -1) {
+                freshDb.reportDeliveryJobs[jobIndex].lastRunAt = new Date().toLocaleString('fa-IR', { timeZone: 'Asia/Tehran' });
+                freshDb.reportDeliveryJobs[jobIndex].lastRunStatus = 'error';
+                freshDb.reportDeliveryJobs[jobIndex].lastRunError = err?.message || String(err);
+                freshDb.reportDeliveryJobs[jobIndex].lastSentCount = totalSentCount;
+                freshDb.reportDeliveryJobs[jobIndex].lastTargetCount = totalAttemptedTargets;
+                saveDb(freshDb);
+            }
+        } catch (persistErr) {
+            console.warn('Failed to persist report job error status:', persistErr?.message);
+        }
         throw err;
     }
 }
